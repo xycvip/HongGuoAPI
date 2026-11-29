@@ -7,11 +7,12 @@
   "repo": "xycvip/HongGuoAPI",
   "script": {
     "path": "output/main.br",
+    "url": "https://raw.githubusercontent.com/xycvip/HongGuoAPI/main/output/main.br",
     "size": 188789,
-    "cipherSha256": "71d95582a7b409c0c31ed19b0ac4f0820b4bcbb0b89c99fa056d3c368eb4924e",
+    "cipherSha256": "4f1a816e8942303f43345bf6e1c3124b6214ef49ca2ab7313ec8d94e236cf60f",
     "plainSha256": "b0eb02f0153f4b6072bdea8237d492dc7b394bd90b61f0c59da435859d7cc5f7",
-    "version": "v1.0.2",
-    "builtAt": "2026-11-29 19:55:39 +08:00",
+    "version": "v1.0.3",
+    "builtAt": "2026-11-29 20:00:24 +08:00",
     "encoding": "br+aes-256-cbc"
   }
 }
