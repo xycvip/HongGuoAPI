@@ -16,17 +16,132 @@ on:
 permissions:
   contents: write
 
+# 串行发布：避免排队任务拿旧提交推送导致非快进失败
+concurrency:
+  group: publish-script
+  cancel-in-progress: false
+
 jobs:
   pack:
     runs-on: ubuntu-latest
     steps:
-      - name: 检出代码
+      - name: 检出最新 main
         uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
 
       - name: 安装 Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      - name: 配置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 安装 QuickJS 检查器
+        run: python -m pip install --disable-pip-version-check quickjs==1.19.4
+
+      # 真编译 + 宿主契约 + 功能回归：用 QuickJS 实际加载脚本，坏脚本在此中止，不产生任何产物
+      - name: QuickJS 校验
+        run: |
+          python <<'PY'
+          import json, sys
+          from pathlib import Path
+          import quickjs
+
+          # 定位输入（与 pack 同一规则：INPUT_FILE 或 input/ 下唯一 js）
+          import os
+          inp = os.environ.get("INPUT_FILE", "").strip()
+          if inp:
+              src = Path(inp if os.path.isabs(inp) else "input/" + inp)
+          else:
+              files = sorted(Path("input").glob("*.js"))
+              if len(files) != 1:
+                  raise SystemExit("input/ 下需恰好一个 .js（当前 %d 个）" % len(files))
+              src = files[0]
+          if not src.is_file():
+              raise SystemExit("找不到输入脚本: " + str(src))
+          source = src.read_text(encoding="utf-8")
+          print("校验脚本:", src)
+
+          REQUIRED_FUNCTIONS = (
+              "categories", "catalogPage", "search", "detail", "resolveMedia",
+              "suggestions", "recommendations", "danmaku", "devices", "rankingPage",
+              "rankingBoards", "seasons", "related", "feed", "account", "accountCall",
+              "catalogState", "restoreCatalogState",
+          )
+          HOST_SHIM = """
+            globalThis.host = {
+              fetch: function(spec){ return {status:599, headers:{}, body:'', url:spec&&spec.url||''}; },
+              cacheGet: function(k){ return __gc(String(k)); },
+              cacheSet: function(k,v,ttl){ __gs(String(k), String(v)); },
+              utf8Encode: function(v){ return Array.from(String(v)).map(function(c){return c.charCodeAt(0)&255;}); },
+              utf8Decode: function(v){ return String(v||''); },
+              base64Encode: function(){ return ''; },
+              base64Decode: function(){ return []; },
+              randomBytes: function(n){ return Array.from({length:n}, function(){return 0;}); }
+            };
+          """
+
+          def make_context(shared):
+              ctx = quickjs.Context()
+              ctx.add_callable("__gc", lambda k: shared.get(str(k)))
+              ctx.add_callable("__gs", lambda k, v: shared.__setitem__(str(k), str(v)))
+              ctx.eval(HOST_SHIM)
+              ctx.eval(source)   # 真编译 + 顶层初始化
+              return ctx
+
+          def run_async(ctx, expr):
+              ctx.eval("(async function(){ globalThis.__r = await " + expr + "; })();")
+              for _ in range(20000):
+                  if not ctx.execute_pending_job():
+                      break
+              raw = ctx.eval("JSON.stringify(globalThis.__r)")
+              if not raw or raw == "undefined":
+                  raise AssertionError("异步测试没有产生结果")
+              return json.loads(raw)
+
+          # 1) 宿主契约
+          ctx = make_context({})
+          ctx.eval("globalThis.__probe = " + json.dumps({"f": list(REQUIRED_FUNCTIONS)}) + ";")
+          contract = json.loads(ctx.eval("""(function(){
+            var api = globalThis.HongguoAPI || (typeof module!=='undefined' && module.exports);
+            if(!api || typeof api!=='object') return JSON.stringify({ok:false,err:'HongguoAPI 未初始化'});
+            var miss=[]; globalThis.__probe.f.forEach(function(n){ if(typeof api[n]!=='function') miss.push(n); });
+            return JSON.stringify({ok:miss.length===0, missing:miss});
+          })()"""))
+          if not contract.get("ok"):
+              raise SystemExit("宿主契约检查失败，缺少导出: " + ", ".join(contract.get("missing", [])))
+          print("QuickJS 真编译 + 顶层初始化: 通过")
+          print("宿主契约 (%d 个函数): 通过" % len(REQUIRED_FUNCTIONS))
+
+          # 2) 功能回归：搜索分页跨 Runtime 状态持久化
+          cache = {}
+          def seed(c):
+              c.eval("HongguoApp.fetchAppSearchPage=function(q,cur){var p=Number(cur&&cur.testPage||1);"
+                     "return {list:[{vod_id:String(100000000000+p),vod_name:'搜索第'+p+'页',vod_episodes:1,vod_remarks:'1集'}],"
+                     "hasMore:p<3,cursor:{testPage:p+1}};};")
+          c1 = make_context(cache); seed(c1)
+          r1 = run_async(c1, "HongguoAPI.search(1,'分页持久化测试')")
+          c2 = make_context(cache); seed(c2)
+          r2 = run_async(c2, "HongguoAPI.search(2,'分页持久化测试')")
+          if not (r1.get("items") and r2.get("items")):
+              raise SystemExit("搜索分页回归失败: %s / %s" % (r1, r2))
+          print("功能回归·搜索跨 Runtime 分页恢复: 通过")
+
+          # 3) 功能回归：detail 网页兜底
+          c3 = make_context({})
+          c3.eval("host.fetch=function(s){return {status:200,headers:{'content-type':'text/html; charset=utf-8'},"
+                  "body:'<html><script>var detail={\"vid_list\":[123456789012345678]}</script></html>',url:s&&s.url||''};};"
+                  "HongguoApp.fetchAppDetailRaw=function(){throw new Error('mock failure');};")
+          d = run_async(c3, "HongguoAPI.detail('123456789012345678')")
+          if not (d.get("chapters") and len(d["chapters"]) >= 1):
+              raise SystemExit("detail 网页兜底回归失败: %s" % d)
+          print("功能回归·detail 网页兜底: 通过")
+          PY
 
       # 全部逻辑内联：输入发现 -> 语法校验 -> 版本递增 -> br 压缩 -> AES 加密 -> 写清单 -> 自检
       # 密钥来自 secrets.SCRIPT_KEY（9 位数字），仓库不放明文；不依赖 tools/ 下任何文件
@@ -96,12 +211,26 @@ jobs:
           const key = getKey();
           const INPUT = resolveInput();
           const plain = fs.readFileSync(INPUT);
+
+          // --- 内容哨兵：体积、HTML 错误页、module.exports 截断 ---
+          const MIN_BYTES = 10 * 1024;
+          const MAX_BYTES = 2 * 1024 * 1024;
+          if (plain.length < MIN_BYTES || plain.length > MAX_BYTES)
+            throw new Error('脚本体积异常: ' + plain.length + ' 字节（允许 ' + MIN_BYTES + '~' + MAX_BYTES + '）');
+          const head = plain.subarray(0, 2048).toString('utf8').toLowerCase();
+          if (head.includes('<html') || head.includes('<!doctype'))
+            throw new Error('文件开头是 HTML，可能下到了错误页');
+          if (!plain.includes(Buffer.from('module.exports')))
+            throw new Error('缺少 module.exports，不是可加载的脚本');
+          if (!plain.subarray(Math.max(0, plain.length - 8192)).includes(Buffer.from('module.exports')))
+            throw new Error('脚本尾部缺少 module.exports，文件可能被截断');
+
           try {
             new vm.Script(plain.toString('utf8'), { filename: path.basename(INPUT) });
           } catch (e) {
             throw new Error('输入 JS 语法校验失败 [' + path.basename(INPUT) + ']: ' + e.message);
           }
-          console.log('输入: ' + path.relative(ROOT, INPUT) + ' (语法校验通过)');
+          console.log('输入: ' + path.relative(ROOT, INPUT) + ' (' + plain.length + ' 字节, 哨兵+语法通过)');
 
           const compressed = zlib.brotliCompressSync(plain, {
             params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },
@@ -112,7 +241,10 @@ jobs:
           const blob = Buffer.concat([MAGIC, Buffer.from([FORMAT_VERSION]), iv, encrypted]);
 
           fs.mkdirSync(OUT_DIR, { recursive: true });
-          fs.writeFileSync(OUT_FILE, blob);
+          // 原子写：先写 .tmp 再 rename，避免中断时留下半截产物
+          const outTmp = OUT_FILE + '.tmp';
+          fs.writeFileSync(outTmp, blob);
+          fs.renameSync(outTmp, OUT_FILE);
 
           const vr = computeVersion(currentVersion(), process.env.VERSION_INPUT);
           // 北京时间 UTC+8，格式 YYYY-MM-DD HH:mm:ss
@@ -131,7 +263,9 @@ jobs:
               encoding: 'br+aes-256-cbc',
             },
           };
-          fs.writeFileSync(MANIFEST, JSON.stringify(manifest, null, 2) + '\n');
+          const manifestTmp = MANIFEST + '.tmp';
+          fs.writeFileSync(manifestTmp, JSON.stringify(manifest, null, 2) + '\n');
+          fs.renameSync(manifestTmp, MANIFEST);
           console.log('版本: ' + vr.mode + ' -> ' + vr.next);
           console.log('原始: ' + plain.length + ' 字节, br: ' + compressed.length + ' 字节, 密文: ' + blob.length + ' 字节');
 
