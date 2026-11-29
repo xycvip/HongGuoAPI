@@ -7,10 +7,10 @@
   "script": {
     "path": "output/main.br",
     "size": 188789,
-    "cipherSha256": "88e6218bf09f222e1396d8c6a930ea79c6c4c7cbac66e43cba9fc44bfd8d4bd9",
+    "cipherSha256": "e93d764613caa742fd4640b819072254aa9904c9e541be8e732261d8685a38be",
     "plainSha256": "b0eb02f0153f4b6072bdea8237d492dc7b394bd90b61f0c59da435859d7cc5f7",
-    "version": "v1.0.0",
-    "builtAt": "2026-11-29 19:37:58 +08:00",
+    "version": "v1.0.1",
+    "builtAt": "2026-11-29 19:45:26 +08:00",
     "encoding": "br+aes-256-cbc"
   }
 }
