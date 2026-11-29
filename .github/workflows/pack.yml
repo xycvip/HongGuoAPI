@@ -170,6 +170,8 @@ jobs:
           const FORMAT_VERSION = 1;
           const PACKAGE_NAMES = (process.env.PACKAGE_NAMES || 'com.x.hongguotv,com.x.hongguotv.beta')
             .split(',').map(s => s.trim()).filter(Boolean);
+          // 仓库溯源，格式对齐 RedGuoAPI：owner/repo（不带域名）
+          const REPO_URL = process.env.REPO_URL || 'xycvip/HongGuoAPI';
           const sha = b => crypto.createHash('sha256').update(b).digest('hex');
 
           // --- 输入发现：任意文件名 ---
@@ -257,6 +259,7 @@ jobs:
           const manifest = {
             schema: 1,
             packageName: PACKAGE_NAMES,
+            repo: REPO_URL,
             script: {
               path: 'output/main.br',
               size: blob.length,
