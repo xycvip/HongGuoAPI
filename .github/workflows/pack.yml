@@ -58,9 +58,13 @@ jobs:
           if inp:
               src = Path(inp if os.path.isabs(inp) else "input/" + inp)
           else:
+              if not Path("input").is_dir():
+                  raise SystemExit("错误：input 文件夹不存在，请创建 input 文件夹并放入一个 .js 脚本")
               files = sorted(Path("input").glob("*.js"))
-              if len(files) != 1:
-                  raise SystemExit("input/ 下需恰好一个 .js（当前 %d 个）" % len(files))
+              if len(files) == 0:
+                  raise SystemExit("错误：input 文件夹里没有 js 文件，请放入一个 .js 脚本后再运行发布脚本")
+              if len(files) > 1:
+                  raise SystemExit("错误：input 文件夹里有 %d 个 js 文件（%s），请只保留一个" % (len(files), ", ".join(f.name for f in files)))
               src = files[0]
           if not src.is_file():
               raise SystemExit("找不到输入脚本: " + str(src))
@@ -171,15 +175,15 @@ jobs:
           // --- 输入发现：任意文件名 ---
           function resolveInput() {
             const dir = path.join(ROOT, 'input');
-            if (!fs.existsSync(dir)) throw new Error('缺少 input/ 目录');
+            if (!fs.existsSync(dir)) throw new Error('错误：input 文件夹不存在，请创建 input 文件夹并放入一个 .js 脚本');
             if (process.env.INPUT_FILE) {
               const p = path.isAbsolute(process.env.INPUT_FILE) ? process.env.INPUT_FILE : path.join(dir, process.env.INPUT_FILE);
               if (!fs.existsSync(p)) throw new Error('INPUT_FILE 不存在: ' + p);
               return p;
             }
             const files = fs.readdirSync(dir).filter(f => f.toLowerCase().endsWith('.js')).sort();
-            if (files.length === 0) throw new Error('input/ 下没有 .js 文件');
-            if (files.length > 1) throw new Error('input/ 下有多个 .js（' + files.join(', ') + '），请只保留一个或用 INPUT_FILE 指定');
+            if (files.length === 0) throw new Error('错误：input 文件夹里没有 js 文件，请放入一个 .js 脚本后再运行发布脚本');
+            if (files.length > 1) throw new Error('错误：input 文件夹里有 ' + files.length + ' 个 js 文件（' + files.join(', ') + '），请只保留一个');
             return path.join(dir, files[0]);
           }
 
@@ -287,8 +291,9 @@ jobs:
           VERSION=$(node -e "process.stdout.write(require('./index.json').script.version)")
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          # 自检已通过（Pack & Verify 失败则不会走到这里），删除输入 js，保持仓库干净
+          # 自检已通过（Pack & Verify 失败则不会走到这里），删除输入 js，但保留 .gitkeep 让 input 文件夹不消失
           rm -f input/*.js
+          mkdir -p input && touch input/.gitkeep
           git add -A input output index.json
           if git diff --cached --quiet; then
             echo "无变化，跳过提交"
