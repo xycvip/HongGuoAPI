@@ -165,6 +165,7 @@ jobs:
           const ROOT = process.cwd();
           const OUT_DIR = path.join(ROOT, 'output');
           const OUT_FILE = path.join(OUT_DIR, 'main.br');
+          // 注：SCRIPT_PATH 在下方定义，产物路径与清单 path/url 共用同一份配置
           const MANIFEST = path.join(ROOT, 'index.json');
           const MAGIC = Buffer.from('HGJS', 'ascii');
           const FORMAT_VERSION = 1;
@@ -172,6 +173,11 @@ jobs:
             .split(',').map(s => s.trim()).filter(Boolean);
           // 仓库溯源，格式对齐 RedGuoAPI：owner/repo（不带域名）
           const REPO_URL = process.env.REPO_URL || 'xycvip/HongGuoAPI';
+          const BRANCH = process.env.BRANCH || 'main';
+          const RAW_BASE = 'https://raw.githubusercontent.com/';
+          const SCRIPT_PATH = 'output/main.br';
+          // 直接拼好完整下载地址，App 拿现成的用，不用自己拼
+          const SCRIPT_URL = RAW_BASE + REPO_URL + '/' + BRANCH + '/' + SCRIPT_PATH;
           const sha = b => crypto.createHash('sha256').update(b).digest('hex');
 
           // --- 输入发现：任意文件名 ---
@@ -261,7 +267,8 @@ jobs:
             packageName: PACKAGE_NAMES,
             repo: REPO_URL,
             script: {
-              path: 'output/main.br',
+              path: SCRIPT_PATH,
+              url: SCRIPT_URL,
               size: blob.length,
               cipherSha256: sha(blob),
               plainSha256: sha(plain),
