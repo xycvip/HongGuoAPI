@@ -1,1 +1,16 @@
-{}
+{
+  "schema": 1,
+  "packageName": [
+    "com.x.hongguotv",
+    "com.x.hongguotv.beta"
+  ],
+  "script": {
+    "path": "output/main.br",
+    "size": 188789,
+    "cipherSha256": "f94af45c23a1f1a4deb1155ba8e1c9cff9288c575782b553b1f15fe06d3f2939",
+    "plainSha256": "b0eb02f0153f4b6072bdea8237d492dc7b394bd90b61f0c59da435859d7cc5f7",
+    "version": "v1.0.0",
+    "builtAt": "2026-11-29 18:46:12 +08:00",
+    "encoding": "br+aes-256-cbc"
+  }
+}

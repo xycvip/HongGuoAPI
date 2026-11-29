@@ -1,0 +1,95 @@
+name: 还原脚本
+
+# 手动触发：把 output 的加密脚本还原为明文 JS，作为 artifact(zip) 保留 1 天
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  decrypt:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # 全部内联：读 index.json 的 path -> 校验密文 -> 解密 -> 解压 -> 校验明文 -> 写 hongguo<日时分>.js
+      # 密钥来自 secrets.SCRIPT_KEY（9 位数字），与打包链路同一派生规则
+      - name: 解密并还原
+        id: dec
+        env:
+          SCRIPT_KEY: ${{ secrets.SCRIPT_KEY }}
+        run: |
+          # 北京时间日时分 DDHHMM，供文件名与 artifact(zip) 命名共用
+          STAMP=$(TZ=Asia/Shanghai date +%d%H%M)
+          echo "stamp=$STAMP" >> "$GITHUB_OUTPUT"
+          export STAMP
+          node <<'NODE'
+          'use strict';
+          const fs = require('fs');
+          const path = require('path');
+          const zlib = require('zlib');
+          const crypto = require('crypto');
+
+          const ROOT = process.cwd();
+          const MANIFEST = path.join(ROOT, 'index.json');
+          const sha = b => crypto.createHash('sha256').update(b).digest('hex');
+
+          // 读取清单，拿到加密产物路径
+          if (!fs.existsSync(MANIFEST)) throw new Error('缺少 index.json');
+          const manifest = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'));
+          const rel = manifest.script && manifest.script.path;
+          if (!rel) throw new Error('index.json 缺少 script.path');
+          const src = path.join(ROOT, rel);
+          if (!fs.existsSync(src)) throw new Error('找不到加密产物: ' + rel);
+          const blob = fs.readFileSync(src);
+
+          // 头部校验
+          if (blob.subarray(0, 4).toString('ascii') !== 'HGJS') throw new Error('magic 不匹配');
+          const fmtVer = blob[4];
+          if (fmtVer !== 1) throw new Error('不支持的格式版本: ' + fmtVer);
+
+          // 密钥：9 位数字 -> SHA-256 -> 32 字节（与打包一致）
+          const pin = (process.env.SCRIPT_KEY || '').trim();
+          if (!/^\d{9}$/.test(pin)) throw new Error('SCRIPT_KEY 必须是 9 位数字');
+          const key = crypto.createHash('sha256').update(pin, 'utf8').digest();
+
+          // 下载/读取后立即校验密文完整性
+          if (sha(blob) !== manifest.script.cipherSha256) throw new Error('密文 sha 不匹配 index.json');
+
+          // AES-256-CBC 解密 -> Brotli 解压
+          const iv = blob.subarray(5, 21);
+          const enc = blob.subarray(21);
+          const dec = crypto.createDecipheriv('aes-256-cbc', key, iv);
+          const compressed = Buffer.concat([dec.update(enc), dec.final()]);
+          const plain = zlib.brotliDecompressSync(compressed);
+
+          // 校验明文身份
+          if (sha(plain) !== manifest.script.plainSha256) throw new Error('明文 sha 不匹配 index.json');
+
+          // 直接输出到仓库根目录，文件名：hongguo + 北京时间日时分（DDHHMM），如 hongguo291900.js
+          // 时间戳由 shell 传入（与 artifact zip 名共用同一个值），不建子目录
+          const stamp = process.env.STAMP;
+          if (!stamp) throw new Error('缺少 STAMP 环境变量');
+          const outName = 'hongguo' + stamp + '.js';
+          const outFile = path.join(ROOT, outName);
+          fs.writeFileSync(outFile, plain);
+
+          console.log('源产物:    ' + rel + ' (' + blob.length + ' 字节)');
+          console.log('还原输出:  ' + path.relative(ROOT, outFile) + ' (' + plain.length + ' 字节)');
+          console.log('密文/明文 sha 校验通过，版本: ' + (manifest.script.version || '-'));
+          NODE
+
+      # 明文不进 git 历史，作为 artifact 保留 1 天后自动删除
+      - name: 上传还原结果
+        uses: actions/upload-artifact@v4
+        with:
+          name: hongguo${{ steps.dec.outputs.stamp }}
+          path: hongguo*.js
+          retention-days: 1

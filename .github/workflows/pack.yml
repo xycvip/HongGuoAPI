@@ -1,0 +1,165 @@
+name: 发布脚本
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'input/*.js'
+      - '.github/workflows/pack.yml'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '指定版本号（如 1.0.1，留空自动 +0.0.1）'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # 全部逻辑内联：输入发现 -> 语法校验 -> 版本递增 -> br 压缩 -> AES 加密 -> 写清单 -> 自检
+      # 密钥来自 secrets.SCRIPT_KEY（9 位数字），仓库不放明文；不依赖 tools/ 下任何文件
+      - name: 打包并自检
+        env:
+          SCRIPT_KEY: ${{ secrets.SCRIPT_KEY }}
+          VERSION_INPUT: ${{ github.event.inputs.version }}
+        run: |
+          node <<'NODE'
+          'use strict';
+          const fs = require('fs');
+          const path = require('path');
+          const zlib = require('zlib');
+          const crypto = require('crypto');
+          const vm = require('vm');
+
+          const ROOT = process.cwd();
+          const OUT_DIR = path.join(ROOT, 'output');
+          const OUT_FILE = path.join(OUT_DIR, 'main.br');
+          const MANIFEST = path.join(ROOT, 'index.json');
+          const MAGIC = Buffer.from('HGJS', 'ascii');
+          const FORMAT_VERSION = 1;
+          const PACKAGE_NAMES = (process.env.PACKAGE_NAMES || 'com.x.hongguotv,com.x.hongguotv.beta')
+            .split(',').map(s => s.trim()).filter(Boolean);
+          const sha = b => crypto.createHash('sha256').update(b).digest('hex');
+
+          // --- 输入发现：任意文件名 ---
+          function resolveInput() {
+            const dir = path.join(ROOT, 'input');
+            if (!fs.existsSync(dir)) throw new Error('缺少 input/ 目录');
+            if (process.env.INPUT_FILE) {
+              const p = path.isAbsolute(process.env.INPUT_FILE) ? process.env.INPUT_FILE : path.join(dir, process.env.INPUT_FILE);
+              if (!fs.existsSync(p)) throw new Error('INPUT_FILE 不存在: ' + p);
+              return p;
+            }
+            const files = fs.readdirSync(dir).filter(f => f.toLowerCase().endsWith('.js')).sort();
+            if (files.length === 0) throw new Error('input/ 下没有 .js 文件');
+            if (files.length > 1) throw new Error('input/ 下有多个 .js（' + files.join(', ') + '），请只保留一个或用 INPUT_FILE 指定');
+            return path.join(dir, files[0]);
+          }
+
+          // --- 版本：基准来自 index.json，自动 +0.0.1；手动补 v ---
+          function parseVer(v) {
+            const m = String(v).trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)$/);
+            if (!m) throw new Error('版本号格式无效: ' + v + '（应为 1.0.1 或 v1.0.1）');
+            return m.slice(1).map(Number);
+          }
+          function computeVersion(cur, input) {
+            input = (input || '').trim();
+            if (input) return { next: 'v' + parseVer(input).join('.'), mode: '手动' };
+            if (!cur || cur === 'v0.0.0') return { next: 'v1.0.0', mode: '首次' };
+            const p = parseVer(cur); p[2] += 1;
+            return { next: 'v' + p.join('.'), mode: '自动' };
+          }
+          function currentVersion() {
+            if (!fs.existsSync(MANIFEST)) return '';
+            const o = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'));
+            return (o.script && o.script.version) || '';
+          }
+          function getKey() {
+            const pin = (process.env.SCRIPT_KEY || '').trim();
+            if (!/^\d{9}$/.test(pin)) throw new Error('SCRIPT_KEY 必须是 9 位数字');
+            return crypto.createHash('sha256').update(pin, 'utf8').digest();
+          }
+
+          // --- PACK ---
+          const key = getKey();
+          const INPUT = resolveInput();
+          const plain = fs.readFileSync(INPUT);
+          try {
+            new vm.Script(plain.toString('utf8'), { filename: path.basename(INPUT) });
+          } catch (e) {
+            throw new Error('输入 JS 语法校验失败 [' + path.basename(INPUT) + ']: ' + e.message);
+          }
+          console.log('输入: ' + path.relative(ROOT, INPUT) + ' (语法校验通过)');
+
+          const compressed = zlib.brotliCompressSync(plain, {
+            params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },
+          });
+          const iv = crypto.randomBytes(16);
+          const cipher = crypto.createCipheriv('aes-256-cbc', key, iv);
+          const encrypted = Buffer.concat([cipher.update(compressed), cipher.final()]);
+          const blob = Buffer.concat([MAGIC, Buffer.from([FORMAT_VERSION]), iv, encrypted]);
+
+          fs.mkdirSync(OUT_DIR, { recursive: true });
+          fs.writeFileSync(OUT_FILE, blob);
+
+          const vr = computeVersion(currentVersion(), process.env.VERSION_INPUT);
+          // 北京时间 UTC+8，格式 YYYY-MM-DD HH:mm:ss
+          const bjTime = new Date(Date.now() + 8 * 60 * 60 * 1000);
+          const builtAt = bjTime.toISOString().replace('T', ' ').slice(0, 19) + ' +08:00';
+          const manifest = {
+            schema: 1,
+            packageName: PACKAGE_NAMES,
+            script: {
+              path: 'output/main.br',
+              size: blob.length,
+              cipherSha256: sha(blob),
+              plainSha256: sha(plain),
+              version: vr.next,
+              builtAt,
+              encoding: 'br+aes-256-cbc',
+            },
+          };
+          fs.writeFileSync(MANIFEST, JSON.stringify(manifest, null, 2) + '\n');
+          console.log('版本: ' + vr.mode + ' -> ' + vr.next);
+          console.log('原始: ' + plain.length + ' 字节, br: ' + compressed.length + ' 字节, 密文: ' + blob.length + ' 字节');
+
+          // --- VERIFY（自检，失败则 step 退出码非 0，不提交） ---
+          const check = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'));
+          if (blob.subarray(0, 4).toString('ascii') !== 'HGJS') throw new Error('magic 不匹配');
+          if (sha(blob) !== check.script.cipherSha256) throw new Error('密文 sha 不匹配');
+          const iv2 = blob.subarray(5, 21);
+          const dec = crypto.createDecipheriv('aes-256-cbc', key, iv2);
+          const decomp = Buffer.concat([dec.update(blob.subarray(21)), dec.final()]);
+          const restored = zlib.brotliDecompressSync(decomp);
+          if (sha(restored) !== check.script.plainSha256) throw new Error('明文 sha 不匹配');
+          if (!restored.equals(plain)) throw new Error('解密解压字节与原文件不一致');
+          console.log('自检通过: 字节一致 + 密文/明文 sha 全部匹配');
+          NODE
+
+      - name: 提交产物并清理输入
+        run: |
+          VERSION=$(node -e "process.stdout.write(require('./index.json').script.version)")
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          # 自检已通过（Pack & Verify 失败则不会走到这里），删除输入 js，保持仓库干净
+          rm -f input/*.js
+          git add -A input output index.json
+          if git diff --cached --quiet; then
+            echo "无变化，跳过提交"
+          else
+            # [skip ci] 双保险：避免本次 push 再次触发 workflow（GITHUB_TOKEN 默认也不触发）
+            git commit -m "chore: release $VERSION [skip ci]"
+            git push
+          fi
