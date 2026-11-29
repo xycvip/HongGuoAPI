@@ -4865,8 +4865,8 @@ const _AES = (function(){
   // ---- V5 签名器宿主适配：只用自带原语 + App host 已提供的 utf8/random/base64 ----
   const V5H = {
     md5: (b) => _MD5(b),
-    hexDecode: (s) => new Uint8Array(Buffer.from(String(s),'hex')),
-    hexEncode: (b) => Buffer.from(b).toString('hex'),
+    hexDecode: (s) => { const h=String(s).replace(/[^0-9a-fA-F]/g,''), n=h.length>>1, o=new Uint8Array(n); for(let i=0;i<n;i++)o[i]=parseInt(h.substr(i*2,2),16); return o; },
+    hexEncode: (b) => Array.from(b, x=>(x&255).toString(16).padStart(2,'0')).join(''),
     base64Encode: (b) => host.base64Encode(b),
     utf8Encode: (s) => host.utf8Encode(s),
     randomBytes: (n) => host.randomBytes(n),
