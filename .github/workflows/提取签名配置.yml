@@ -1,4 +1,4 @@
-name: 提取并追踪当前 APK 签名配置
+name: 增量提取 APK 签名配置
 
 on:
   workflow_dispatch:
@@ -73,85 +73,20 @@ jobs:
           print(f"APK核验完成：{info['dex_count']} 个 DEX；SHA-256 已记录")
           PY
 
-      - name: 安装反编译工具
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq unzip
-          META="$(curl -fsSL https://api.github.com/repos/skylot/jadx/releases/latest)"
-          URL="$(printf '%s' "$META" | jq -r '.assets[] | select(.name | test("^jadx-[0-9.]+\\.zip$")) | .browser_download_url' | head -n 1)"
-          if [ -z "$URL" ] || [ "$URL" = "null" ]; then
-            echo "::error::无法获取 JADX 发布包"
-            exit 1
-          fi
-          curl -fsSL "$URL" -o /tmp/jadx.zip
-          mkdir -p /tmp/jadx-bin
-          unzip -q /tmp/jadx.zip -d /tmp/jadx-bin
-          chmod +x /tmp/jadx-bin/bin/jadx
-          /tmp/jadx-bin/bin/jadx --version
-
-      - name: 反编译当前 APK（限时）
-        id: decompile
-        continue-on-error: true
-        run: |
-          set -uo pipefail
-          mkdir -p /tmp/current-apk-source
-          timeout 1200s /tmp/jadx-bin/bin/jadx \
-            --no-res --no-debug-info --show-bad-code --threads-count 4 \
-            --output-dir /tmp/current-apk-source /tmp/source.apk \
-            > /tmp/jadx.log 2>&1
-          CODE=$?
-          echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
-          tail -n 40 /tmp/jadx.log || true
-          if [ "$CODE" -eq 124 ]; then
-            echo "JADX 达到 20 分钟上限；保留部分反编译结果供诊断"
-          elif [ "$CODE" -ne 0 ]; then
-            echo "JADX 未完整完成；将继续整理已有结果"
-          else
-            echo "当前 APK 反编译完成"
-          fi
-          exit 0
-
-      - name: 分析当前 APK 的真实签名调用链
+      - name: 记录 APK 基本信息
         run: |
           set -euo pipefail
           python - <<'PY'
-          import json, re
+          import json, zipfile
           from pathlib import Path
-
-          root=Path('/tmp/current-apk-source')
-          terms=re.compile(r'x-medusa|x-gorgon|x-khronos|sign_key|signature|signing|medusa|argus|helios|gorgon|material|profile|mssdk|8662|encrypt|decrypt|secret|token',re.I)
-          redact=re.compile(r'(?i)([A-Za-z0-9+/]{24,}={0,2}|[0-9a-f]{32,})')
-          ranked=[]
-          scanned=0
-          if root.exists():
-              for p in root.rglob('*.java'):
-                  scanned+=1
-                  try: lines=p.read_text(errors='replace').splitlines()
-                  except Exception: continue
-                  hits=[i for i,line in enumerate(lines) if terms.search(line)]
-                  if not hits: continue
-                  score=sum(5 if re.search(r'x-medusa|sign_key|medusa|mssdk',lines[i],re.I) else 2 for i in hits)
-                  excerpts=[]
-                  used=set()
-                  for i in hits[:30]:
-                      lo=max(0,i-2); hi=min(len(lines),i+3)
-                      for j in range(lo,hi):
-                          if j not in used:
-                              excerpts.append({'line':j+1,'text':redact.sub('[REDACTED_LONG_VALUE]',lines[j][:500])})
-                              used.add(j)
-                  ranked.append({'class_file':str(p.relative_to(root)),'score':score,
-                                 'hit_count':len(hits),'excerpts':excerpts[:100]})
-          ranked.sort(key=lambda x:(-x['score'],-x['hit_count'],x['class_file']))
-          report=json.loads(Path('/tmp/apk-audit.json').read_text())
-          report.update({'analysis_mode':'current-apk-static-callchain-audit',
-                         'old_js_protocol_used':False,'legacy_profile_fallback_used':False,
-                         'decompiled_java_files_scanned':scanned,
-                         'candidate_class_count':len(ranked),
-                         'candidate_classes':ranked[:100]})
-          Path('/tmp/apk-audit.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
-          print(f"扫描 {scanned} 个反编译类，发现 {len(ranked)} 个签名/加解密候选类")
-          print("本轮只审计当前 APK 的实际代码，不按旧 JS 协议认定配置，不生成或覆盖签名文件。")
+          p=Path('/tmp/source.apk')
+          with zipfile.ZipFile(p) as z:
+              names=z.namelist()
+              dex=[x for x in names if x.endswith('.dex')]
+              data={'dex_count':len(dex),'dex_files':dex,
+                    'config_entries':[x for x in names if x.startswith(('assets/','res/'))]}
+          Path('/tmp/apk-audit.json').write_text(json.dumps(data,ensure_ascii=False,indent=2))
+          print(f"APK结构记录完成：{len(dex)} 个 DEX；不再全量 JADX 反编译")
           PY
 
       - name: 扫描 APK 配置并验证签名参数
@@ -322,12 +257,10 @@ jobs:
           path: |
             /tmp/apk-audit.json
             /tmp/signing-profile-candidates.json
-            /tmp/jadx.log
           if-no-files-found: ignore
           retention-days: 7
 
       - name: 清理 APK 和反编译临时文件
         if: always()
         run: |
-          rm -f /tmp/source.apk /tmp/jadx.zip
-          rm -rf /tmp/current-apk-source /tmp/jadx-bin
+          rm -f /tmp/source.apk
