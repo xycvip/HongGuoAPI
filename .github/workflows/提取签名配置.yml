@@ -115,7 +115,7 @@ jobs:
                       raw = data[p:end].replace(b'\xc0\x80', b'\x00')
                       result.append((raw.decode('utf-8', errors='replace'), item_off))
                   except Exception:
-                      result.append('')
+                      result.append(('', item_off))
               return result
 
           def add_candidate(raw_id, raw_material):
@@ -170,16 +170,16 @@ jobs:
                                   if not any(abs(string_off - key_off) <= 262144 for key_off in key_offsets):
                                       continue
                                   value = value.strip()
-                                      if not re.fullmatch(r'[A-Za-z0-9_+/=-]{4,128}', value):
-                                          continue
-                                      try:
-                                          decoded = base64.b64decode(value, validate=True)
-                                          if expected == 'material' and len(decoded) == 32:
-                                              found.append((string_off, value))
-                                          elif expected == 'id' and 1 <= len(decoded) <= 64:
-                                              found.append((string_off, value))
-                                      except Exception:
-                                          pass
+                                  if not re.fullmatch(r'[A-Za-z0-9_+/=-]{4,128}', value):
+                                      continue
+                                  try:
+                                      decoded = base64.b64decode(value, validate=True)
+                                      if expected == 'material' and len(decoded) == 32:
+                                          found.append((string_off, value))
+                                      elif expected == 'id' and 1 <= len(decoded) <= 64:
+                                          found.append((string_off, value))
+                                  except Exception:
+                                      pass
                               return found
                           id_values = b64_values(id_keys, 'id')
                           material_values = b64_values(material_keys, 'material')
