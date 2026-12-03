@@ -1,0 +1,173 @@
+name: 提取并加密签名配置
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "APK 下载地址（首次必填，之后留空自动沿用上次地址）"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: extract-signing-config
+  cancel-in-progress: false
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: 准备 APK 地址
+        id: source
+        env:
+          INPUT_APK_URL: ${{ inputs.apk_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p .github
+          URL="$(printf '%s' "$INPUT_APK_URL" | xargs)"
+          if [ -z "$URL" ] && [ -f .github/apk_source_url.txt ]; then
+            URL="$(cat .github/apk_source_url.txt)"
+          fi
+          if [ -z "$URL" ]; then
+            echo "::error::首次运行请填写 APK 下载地址"
+            exit 1
+          fi
+          case "$URL" in
+            https://*) ;;
+            *) echo "::error::APK 地址必须使用 HTTPS"; exit 1 ;;
+          esac
+          printf '%s' "$URL" > .github/apk_source_url.txt
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "已确定 APK 下载地址（不在日志中显示）"
+
+      - name: 下载 APK
+        env:
+          APK_URL: ${{ steps.source.outputs.url }}
+        run: |
+          set -euo pipefail
+          curl --fail --location --silent --show-error --retry 3 \
+            --connect-timeout 30 --max-time 600 \
+            "$APK_URL" -o /tmp/source.apk
+          python - <<'PY'
+          import zipfile
+          if not zipfile.is_zipfile('/tmp/source.apk'):
+              raise SystemExit('下载内容不是有效 APK/ZIP 文件')
+          with zipfile.ZipFile('/tmp/source.apk') as z:
+              bad = z.testzip()
+              if bad:
+                  raise SystemExit('APK 压缩包损坏')
+          print('APK 下载完成')
+          PY
+
+      - name: 提取并生成加密文件与临时明文 ZIP
+        env:
+          SCRIPT_KEY: ${{ secrets.SCRIPT_KEY }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import base64, hashlib, json, os, secrets, zipfile, re
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+          apk = Path('/tmp/source.apk')
+          candidates = []
+          patterns = [
+              re.compile(rb"[\"']id[\"']\\s*:\\s*[\"']([A-Za-z0-9_+/=-]{4,128})[\"'].{0,1200}?[\"']material[\"']\\s*:\\s*[\"']([A-Za-z0-9_+/=-]{40,128})[\"']", re.S),
+              re.compile(rb"[\"']material[\"']\\s*:\\s*[\"']([A-Za-z0-9_+/=-]{40,128})[\"'].{0,1200}?[\"']id[\"']\\s*:\\s*[\"']([A-Za-z0-9_+/=-]{4,128})[\"']", re.S),
+          ]
+          with zipfile.ZipFile(apk) as z:
+              for info in z.infolist():
+                  if info.is_dir() or info.file_size > 80 * 1024 * 1024:
+                      continue
+                  try:
+                      data = z.read(info)
+                  except Exception:
+                      continue
+                  for m in patterns[0].finditer(data):
+                      candidates.append((m.group(1), m.group(2)))
+                  for m in patterns[1].finditer(data):
+                      candidates.append((m.group(2), m.group(1)))
+
+          valid = set()
+          for raw_id, raw_material in candidates:
+              try:
+                  ident, material = raw_id.decode('ascii'), raw_material.decode('ascii')
+                  id_bytes = base64.b64decode(ident, validate=True)
+                  material_bytes = base64.b64decode(material, validate=True)
+                  if id_bytes and len(material_bytes) == 32:
+                      valid.add((ident, material))
+              except Exception:
+                  pass
+          if len(valid) != 1:
+              raise SystemExit('未能唯一识别签名配置（符合格式的候选组数：%d）。请确认 APK 内包含可直接读取的配置。' % len(valid))
+
+          ident, material = next(iter(valid))
+          payload = (json.dumps({'id': ident, 'material': material}, separators=(',', ':')) + '\\n').encode()
+          secret = os.environ.get('SCRIPT_KEY', '').strip()
+          if not secret:
+              raise SystemExit('仓库未配置 SCRIPT_KEY')
+          key = hashlib.sha256(('HongGuoAPI/signing-config/v1:' + secret).encode()).digest()
+          nonce = secrets.token_bytes(12)
+          encrypted = AESGCM(key).encrypt(nonce, payload, b'HGSC1')
+
+          out = Path('output')
+          out.mkdir(exist_ok=True)
+          (out / 'signing.json.enc').write_bytes(b'HGS1' + nonce + encrypted)
+
+          Path('/tmp/signing.json').write_bytes(payload)
+          with zipfile.ZipFile('/tmp/signing.zip', 'w', zipfile.ZIP_DEFLATED) as z:
+              z.write('/tmp/signing.json', 'signing.json')
+          print('签名配置提取成功；已生成加密文件和临时 ZIP（字段值不写入日志）')
+          PY
+
+      - name: 提交加密文件和默认 APK 地址
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add output/signing.json.enc .github/apk_source_url.txt
+          if git diff --cached --quiet; then
+            echo "加密文件无变化，跳过提交"
+          else
+            git commit -m "chore: 更新加密签名配置 [skip ci]"
+            git push origin HEAD:main
+          fi
+
+      - name: 上传 5 分钟临时明文 ZIP
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: signing-${{ github.run_id }}
+          path: /tmp/signing.zip
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: 5 分钟后删除临时 ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          echo "临时 ZIP 已上传；将在 300 秒后清理"
+          sleep 300
+          if [ -n "$ARTIFACT_ID" ]; then
+            gh api --method DELETE "repos/$REPOSITORY/actions/artifacts/$ARTIFACT_ID"
+            echo "临时 ZIP 已清理"
+          else
+            echo "::error::未获取到 Artifact ID，无法执行自动清理"
+            exit 1
+          fi
+
+      - name: 清理运行器临时明文
+        if: always()
+        run: rm -f /tmp/source.apk /tmp/signing.json /tmp/signing.zip
