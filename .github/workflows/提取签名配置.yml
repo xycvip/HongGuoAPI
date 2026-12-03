@@ -68,6 +68,74 @@ jobs:
           print('APK 下载完成')
           PY
 
+      - name: DEX 方法级诊断（不输出敏感值）
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check "androguard==4.1.3"
+          python - <<'PY'
+          import base64, hashlib, json, re, zipfile
+          from pathlib import Path
+          report = {"apk_entries": [], "dex_count": 0, "method_count": 0, "matched_methods": [], "errors": []}
+          hint_re = re.compile(r"material|secret|sign(?:ature)?|token|app.?key|device.?id|auth|encrypt|cipher|\bid\b", re.I)
+          b64_re = re.compile(r"^[A-Za-z0-9_+/=-]{4,512}$")
+          try:
+              from androguard.misc import AnalyzeAPK
+              apk, dex_list, analysis = AnalyzeAPK("/tmp/source.apk")
+              report["dex_count"] = len(dex_list)
+              methods = {}
+              for string_analysis in analysis.get_strings():
+                  value = string_analysis.get_value()
+                  for _, method in string_analysis.get_xref_from():
+                      key = (method.get_class_name(), method.get_name(), method.get_descriptor())
+                      methods.setdefault(key, []).append(value)
+              report["method_count"] = len(methods)
+              ranked = []
+              for signature, values in methods.items():
+                  unique = list(dict.fromkeys(str(v) for v in values))
+                  hints = sorted({m.group(0).lower() for v in unique for m in hint_re.finditer(v)})
+                  if not hints:
+                      continue
+                  candidates = []
+                  for value in unique:
+                      value = value.strip()
+                      if b64_re.fullmatch(value):
+                          try:
+                              raw = base64.b64decode(value, validate=True)
+                              if raw:
+                                  candidates.append({"chars": len(value), "decoded_bytes": len(raw),
+                                                     "sha256": hashlib.sha256(raw).hexdigest()[:12]})
+                          except Exception:
+                              pass
+                  score = (8 if any("material" in h for h in hints) else 0) + (4 if any("sign" in h for h in hints) else 0) + (2 if any("secret" in h or "key" in h for h in hints) else 0) + min(len(candidates), 10)
+                  if candidates or any(any(k in v.lower() for k in ("material", "signature", "sign_key", "secret")) for v in unique):
+                      ranked.append((score, signature, hints, candidates, len(unique)))
+              ranked.sort(key=lambda x: (-x[0], x[1]))
+              for score, signature, hints, candidates, string_count in ranked[:150]:
+                  report["matched_methods"].append({
+                      "class": signature[0], "method": signature[1], "descriptor": signature[2],
+                      "score": score, "hint_terms": hints, "string_count": string_count,
+                      "base64_candidates": candidates[:40]
+                  })
+              with zipfile.ZipFile("/tmp/source.apk") as z:
+                  for info in z.infolist():
+                      name=info.filename.lower()
+                      if name.endswith(".so") or any(x in name for x in ("assets/", "res/raw", "resources.arsc")):
+                          if info.file_size <= 40*1024*1024:
+                              data=z.read(info)
+                              lower=data.lower()
+                              terms=[t.decode() for t in (b"material",b"signature",b"sign_key",b"secret",b"app_key",b"token") if t in lower]
+                              if terms:
+                                  report["apk_entries"].append({"path":info.filename,"size":info.file_size,"terms":terms})
+          except Exception as e:
+              report["errors"].append(type(e).__name__ + ": " + str(e)[:300])
+          Path("/tmp/signing-diagnostics.json").write_text(json.dumps(report,ensure_ascii=False,indent=2))
+          print("DEX 方法级诊断完成：DEX=%d，方法=%d，重点方法=%d，资源命中文件=%d；不记录原始字段值" %
+                (report["dex_count"], report["method_count"], len(report["matched_methods"]), len(report["apk_entries"])))
+          if report["errors"]:
+              print("诊断异常：" + "; ".join(report["errors"]))
+          PY
+
       - name: 提取并生成加密文件与临时明文 ZIP
         env:
           SCRIPT_KEY: ${{ secrets.SCRIPT_KEY }}
@@ -226,6 +294,15 @@ jobs:
               z.write('/tmp/signing.json', 'signing.json')
           print('签名配置提取成功；已生成加密文件和临时 ZIP（字段值不写入日志）')
           PY
+
+      - name: 上传 DEX 方法级诊断报告
+        if: always() && hashFiles('/tmp/signing-diagnostics.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: signing-diagnostics-${{ github.run_id }}
+          path: /tmp/signing-diagnostics.json
+          if-no-files-found: warn
+          retention-days: 1
 
       - name: 提交加密文件和默认 APK 地址
         run: |
