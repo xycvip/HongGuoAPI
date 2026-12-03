@@ -330,10 +330,10 @@ jobs:
         run: |
           set -euo pipefail
           sleep 120
-          curl --fail --silent --show-error \\
-            -X DELETE \\
-            -H "Authorization: Bearer $GH_TOKEN" \\
-            -H "Accept: application/vnd.github+json" \\
+          curl --fail --silent --show-error \
+            -X DELETE \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID"
           echo "明文 ZIP Artifact 已在 120 秒后删除"
 
