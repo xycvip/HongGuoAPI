@@ -91,7 +91,6 @@ jobs:
 
       - name: 扫描 APK 配置并验证签名参数
         id: profile
-        continue-on-error: true
         run: |
           set -euo pipefail
           python -m pip install --quiet pycryptodome
@@ -100,153 +99,159 @@ jobs:
           from pathlib import Path
           from Crypto.Cipher import AES
 
-          APK=Path('/tmp/source.apk')
-          APPID=b'8662'
-          B64=re.compile(rb'(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/])')
-          seen=set()
-          candidates=[]
-          locations=[]
-          scanned=0
+          APP=b'8662'
+          report={'method':'profileConfiguration-compatible','apk_entries_scanned':0,
+                  'base64_candidates':0,'decrypt_success':0,'protocol_matches':0,
+                  'valid_profiles':0,'candidate_locations':[],'profiles':[]}
 
           def rc4(data,key):
-              S=list(range(256)); j=0
+              s=list(range(256)); j=0
               for i in range(256):
-                  j=(j+S[i]+key[i%len(key)])&255
-                  S[i],S[j]=S[j],S[i]
+                  j=(j+s[i]+key[i%len(key)])&255
+                  s[i],s[j]=s[j],s[i]
               i=j=0; out=bytearray()
-              for b in data:
-                  i=(i+1)&255; j=(j+S[i])&255
-                  S[i],S[j]=S[j],S[i]
-                  out.append(b ^ S[(S[i]+S[j])&255])
+              for value in data:
+                  i=(i+1)&255; j=(j+s[i])&255
+                  s[i],s[j]=s[j],s[i]
+                  out.append(value ^ s[(s[i]+s[j])&255])
               return bytes(out)
 
+          def varint(buf,pos):
+              n=0
+              for i in range(10):
+                  if pos>=len(buf): raise ValueError('truncated_varint')
+                  v=buf[pos]; pos+=1
+                  if i==9 and v>1: raise ValueError('varint_overflow')
+                  n |= (v&127) << (7*i)
+                  if v<128: return n,pos
+              raise ValueError('bad_varint')
+
           def fields(buf):
-              out=[]; p=0
-              while p<len(buf):
-                  v=0; shift=0
-                  while True:
-                      if p>=len(buf) or shift>63: raise ValueError('bad varint')
-                      b=buf[p]; p+=1; v|=(b&127)<<shift
-                      if b<128: break
-                      shift+=7
-                  n=v>>3; wt=v&7
-                  if n<=0: raise ValueError('bad field')
-                  if wt==0:
-                      x=0; sh=0
-                      while True:
-                          if p>=len(buf) or sh>63: raise ValueError('bad value')
-                          b=buf[p]; p+=1; x|=(b&127)<<sh
-                          if b<128: break
-                          sh+=7
-                      out.append((n,wt,x))
-                  elif wt==2:
-                      ln=0; sh=0
-                      while True:
-                          if p>=len(buf) or sh>63: raise ValueError('bad length')
-                          b=buf[p]; p+=1; ln|=(b&127)<<sh
-                          if b<128: break
-                          sh+=7
-                      if ln<0 or p+ln>len(buf): raise ValueError('bad bytes')
-                      out.append((n,wt,buf[p:p+ln])); p+=ln
-                  elif wt==1:
-                      if p+8>len(buf): raise ValueError('bad fixed64')
-                      p+=8
-                  elif wt==5:
-                      if p+4>len(buf): raise ValueError('bad fixed32')
-                      p+=4
-                  else: raise ValueError('unsupported wire')
-              return out
+              pos=0
+              while pos<len(buf):
+                  tag,pos=varint(buf,pos); field,wire=tag>>3,tag&7
+                  if field<=0: raise ValueError('bad_tag')
+                  if wire==0: value,pos=varint(buf,pos)
+                  elif wire==2:
+                      size,pos=varint(buf,pos)
+                      if size>len(buf)-pos: raise ValueError('bad_length')
+                      value=buf[pos:pos+size]; pos+=size
+                  else: raise ValueError('bad_wire')
+                  yield field,wire,value
 
-          def decode(raw):
-              if len(raw)<20 or (len(raw)-4)%16: return None
-              prefix=raw[:4]; encrypted=raw[4:]
-              key=hashlib.md5(APPID+prefix+APPID).digest()
-              plain=AES.new(key,AES.MODE_CBC,iv=b'\0'*16).decrypt(encrypted)
-              pad=plain[-1]
-              if not 1<=pad<=16 or plain[-pad:]!=bytes([pad])*pad: return None
-              inner=plain[:-pad]
-              if len(inner)<9: return None
-              head,body,tail=inner[:4],inner[4:-4],inner[-4:]
-              rc4key=hashlib.sha1(head+APPID+prefix).digest()
-              data=bytearray(rc4(body,rc4key)[::-1])
+          # 完整复用已成功运行的协议：AES-ECB（不是 CBC），随后 RC4、逆序、XOR。
+          def decode_config(encoded):
+              if len(encoded)>131072 or len(encoded)%4 or not re.fullmatch(
+                  r'(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?',encoded):
+                  raise ValueError('base64_format')
+              data=base64.b64decode(encoded,validate=True)
+              if len(data)<20 or (len(data)-4)%16: raise ValueError('outer_size')
+              prefix=data[:4]
+              key=hashlib.md5(APP+prefix+APP).digest()
+              padded=AES.new(key,AES.MODE_ECB).decrypt(data[4:])
+              pad=padded[-1]
+              if not 1<=pad<=16 or padded[-pad:]!=bytes([pad])*pad:
+                  raise ValueError('padding')
+              plain=padded[:-pad]
+              if len(plain)<8: raise ValueError('inner_frame')
+              head,tail=plain[:4],plain[-4:]
+              inner=rc4(plain[4:-4],hashlib.sha1(head+APP+prefix).digest())
               mask=0
-              for b in prefix+head+tail: mask ^= b
-              for i in range(len(data)): data[i] ^= mask
-              fs=fields(bytes(data))
-              vals={}
-              for n,w,v in fs: vals.setdefault(n,[]).append((w,v))
-              if vals.get(2,[(None,None)])[0][1] not in (b'mssdk','mssdk'): return None
-              if vals.get(5,[(None,None)])[0][1] != 8662: return None
-              ids=[v for w,v in vals.get(3,[]) if w==2 and 1<=len(v)<=128]
-              if len(ids)!=1: return None
-              materials=[]
-              for w,entry in vals.get(8,[]):
-                  if w!=2: continue
-                  try: nested=fields(entry)
-                  except Exception: continue
-                  nv={}
-                  for n,ww,v in nested: nv.setdefault(n,[]).append((ww,v))
-                  names=[v for ww,v in nv.get(1,[]) if ww==2]
-                  if b'sign_key' not in names: continue
-                  for ww,v in nv.get(2,[]):
-                      if ww==2:
-                          try: m=base64.b64decode(v,validate=True)
-                          except Exception: continue
-                          if len(m)==32: materials.append(base64.b64encode(m).decode())
-              if len(materials)!=1: return None
-              return {'id':base64.b64encode(ids[0]).decode(),'material':materials[0],
-                      'id_length':len(ids[0]),'material_length':32}
+              for value in prefix+head+tail: mask ^= value
+              return bytes(value^mask for value in inner[::-1])
 
-          with zipfile.ZipFile(APK) as z:
-              entries=z.infolist()
-              for info in entries:
-                  try: data=z.read(info)
+          def extract_profile(plain):
+              rows=list(fields(plain)); base={}
+              for field,wire,value in rows:
+                  if field in (2,3,5): base[field]=value
+              # 字段 5 是 length-delimited 的字符串 b'8662'，不能按整数 8662 判断。
+              if base.get(2)!=b'mssdk' or base.get(5)!=b'8662':
+                  raise ValueError('marker_mismatch')
+              ident=base.get(3)
+              if not isinstance(ident,bytes) or not 1<=len(ident)<=128:
+                  raise ValueError('bad_id')
+              keys=[]
+              for field,wire,value in rows:
+                  if field==8:
+                      if wire!=2: raise ValueError('bad_nested_wire')
+                      item={sub_field:sub_value for sub_field,sub_wire,sub_value in fields(value)
+                            if sub_wire==2}
+                      if item.get(1)==b'sign_key':
+                          keys.append(base64.b64decode(item.get(2,b'').decode('ascii'),validate=True))
+              if len(keys)!=1 or len(keys[0])!=32:
+                  raise ValueError('bad_sign_key')
+              return ident,keys[0]
+
+          # 使用之前成功版本的候选边界与长度筛选，避免把 APK 中所有长 Base64 字符串都当配置。
+          pattern=re.compile(rb'(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{20,131070}={0,2}(?![A-Za-z0-9+/=])')
+          candidates={}
+          with zipfile.ZipFile('/tmp/source.apk') as apk:
+              for info in apk.infolist():
+                  if info.is_dir() or info.file_size>100*1024*1024: continue
+                  try: blob=apk.read(info)
                   except Exception: continue
-                  scanned+=1
-                  for m in B64.finditer(data):
-                      token=m.group(0)
-                      if token in seen: continue
-                      seen.add(token)
-                      try: raw=base64.b64decode(token,validate=True)
-                      except Exception: continue
-                      try: result=decode(raw)
-                      except Exception: result=None
-                      if result:
-                          result.update({'apk_entry':info.filename,'byte_offset':m.start(),
-                                         'candidate_sha256':hashlib.sha256(token).hexdigest()})
-                          candidates.append(result)
-              # Keep broad string/DEX hit map to correlate the decoder and config loader.
-              keyword_hits=[]
-              needles=(b'mssdk',b'sign_key',b'8662',b'material',b'profileConfiguration',
-                       b'x-medusa',b'x-gorgon',b'x-argus')
-              for info in entries:
-                  if not (info.filename.endswith(('.dex','.so')) or
-                          info.filename.startswith(('assets/','res/'))): continue
-                  try: data=z.read(info)
-                  except Exception: continue
-                  found=[n.decode() for n in needles if n in data]
-                  if found: keyword_hits.append({'apk_entry':info.filename,'keywords':found})
-          report={'apk_entries_scanned':scanned,'base64_candidates':len(seen),
-                  'decrypt_success_protocol_matches':len(candidates),
-                  'valid_profiles':len(candidates),'profiles':candidates,
-                  'keyword_entry_hits':keyword_hits,
-                  'note':'协议匹配仅证明配置可解密；需结合反编译调用链确认是否为当前运行时实际使用配置。'}
-          Path('/tmp/signing-profile-candidates.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
-          print(f"APK 条目扫描：{scanned}；Base64 候选：{len(seen)}；有效配置：{len(candidates)}")
-          for item in candidates:
-              print("有效配置位置：",item['apk_entry'],"偏移：",item['byte_offset'],
-                    "（参数值不写入日志）")
+                  report['apk_entries_scanned']+=1
+                  for match in pattern.finditer(blob):
+                      raw=match.group(0)
+                      if len(raw)>131072 or len(raw)%4: continue
+                      try:
+                          encoded=raw.decode('ascii')
+                          decoded=base64.b64decode(encoded,validate=True)
+                          if len(decoded)>=20 and (len(decoded)-4)%16==0:
+                              candidates.setdefault(encoded,set()).add(info.filename)
+                      except Exception: pass
+
+          report['base64_candidates']=len(candidates)
+          valid={}
+          for encoded,locations in candidates.items():
+              try:
+                  plain=decode_config(encoded)
+                  report['decrypt_success']+=1
+              except Exception:
+                  continue
+              try:
+                  ident,material=extract_profile(plain)
+                  report['protocol_matches']+=1
+                  ident64=base64.b64encode(ident).decode()
+                  material64=base64.b64encode(material).decode()
+                  fingerprint=hashlib.sha256((ident64+':'+material64).encode()).hexdigest()[:16]
+                  valid.setdefault(fingerprint,{
+                      'id':ident64,'material':material64,
+                      'id_length':len(ident),'material_length':len(material),
+                      'apk_entry':sorted(locations)[0],'byte_offset':None,
+                      'candidate_sha256':hashlib.sha256(encoded.encode()).hexdigest(),
+                      'locations':sorted(locations)
+                  })
+              except Exception:
+                  continue
+
+          report['valid_profiles']=len(valid)
+          report['profiles']=[{k:v for k,v in item.items() if k!='locations'}
+                              for item in valid.values()]
+          report['candidate_locations']=[
+              {'fingerprint':fp,'paths':item['locations'][:12],
+               'path_count':len(item['locations'])}
+              for fp,item in valid.items()
+          ]
+          Path('/tmp/signing-profile-candidates.json').write_text(
+              json.dumps(report,ensure_ascii=False,indent=2))
+          print('APK 条目：%d；Base64 候选：%d；成功解密：%d；协议匹配：%d；唯一配置组：%d' % (
+              report['apk_entries_scanned'],report['base64_candidates'],
+              report['decrypt_success'],report['protocol_matches'],report['valid_profiles']))
+          for item in report['profiles']:
+              print('有效配置位置：%s；参数值不写入日志' % item['apk_entry'])
           PY
           python /tmp/scan_signing_profile.py
           python - <<'PY'
           import json
           from pathlib import Path
-          p=Path('/tmp/apk-audit.json')
-          r=json.loads(p.read_text())
-          c=json.loads(Path('/tmp/signing-profile-candidates.json').read_text())
-          r['profile_scan']={k:c[k] for k in ('apk_entries_scanned','base64_candidates',
-              'decrypt_success_protocol_matches','valid_profiles','keyword_entry_hits')}
-          p.write_text(json.dumps(r,ensure_ascii=False,indent=2))
+          audit=Path('/tmp/apk-audit.json')
+          data=json.loads(audit.read_text())
+          report=json.loads(Path('/tmp/signing-profile-candidates.json').read_text())
+          data['profile_scan']={k:report[k] for k in (
+              'apk_entries_scanned','base64_candidates','decrypt_success',
+              'protocol_matches','valid_profiles','candidate_locations')}
+          audit.write_text(json.dumps(data,ensure_ascii=False,indent=2))
           PY
 
       - name: 唯一配置校验、加密并提交仓库
