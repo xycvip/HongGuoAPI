@@ -320,7 +320,7 @@ jobs:
             'id':p['id'],
             'material':p['material']
           }
-          raw=(json.dumps(signing,ensure_ascii=False,indent=2)+'\\n').encode()
+          raw=(json.dumps(signing,ensure_ascii=False,indent=2)+'\n').encode()
           Path('/tmp/signing.json').write_bytes(raw)
 
           key=hashlib.sha256(os.environ['SCRIPT_KEY'].encode('utf-8')).digest()
@@ -338,7 +338,7 @@ jobs:
           }
           out=Path('output/signing.json.enc')
           out.parent.mkdir(parents=True,exist_ok=True)
-          out.write_text(json.dumps(envelope,ensure_ascii=False,indent=2)+'\\n')
+          out.write_text(json.dumps(envelope,ensure_ascii=False,indent=2)+'\n')
           with zipfile.ZipFile('/tmp/signing.zip','w',zipfile.ZIP_DEFLATED) as archive:
               archive.write('/tmp/signing.json','signing.json')
           PY
@@ -370,11 +370,7 @@ jobs:
         run: |
           set -euo pipefail
           sleep 120
-          curl --fail --silent --show-error \\
-            -X DELETE \\
-            -H "Authorization: Bearer $GH_TOKEN" \\
-            -H "Accept: application/vnd.github+json" \\
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID"
+          curl --fail --silent --show-error -X DELETE -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID"
           echo "明文 ZIP Artifact 已在 120 秒后删除"
 
       - name: 上传当前 APK 审计报告
