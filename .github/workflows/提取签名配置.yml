@@ -68,159 +68,144 @@ jobs:
           print('APK 下载完成')
           PY
 
-      - name: 准备 JADX 反编译环境
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: 下载 JADX
-        run: |
-          set -euo pipefail
-          curl --fail --location --silent --show-error --retry 3 \
-            https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip \
-            -o /tmp/jadx.zip
-          mkdir -p /tmp/jadx
-          unzip -q /tmp/jadx.zip -d /tmp/jadx
-          chmod +x /tmp/jadx/bin/jadx
-          /tmp/jadx/bin/jadx --version
-
       - name: 提取并生成加密文件与临时明文 ZIP
         env:
-          SCRIPT_KEY: ${{ secrets.SCRIPT_KEY }}
+          SCRIPT_KEY: \${{ secrets.SCRIPT_KEY }}
         run: |
           set -euo pipefail
           python -m pip install --disable-pip-version-check cryptography
           python - <<'PY'
-          import base64, hashlib, json, os, secrets, zipfile, re, subprocess
+          import base64, hashlib, json, os, secrets, struct, zipfile, re
           from pathlib import Path
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
           apk = Path('/tmp/source.apk')
-          decompiled = Path('/tmp/jadx-out')
-          decompiled.mkdir(parents=True, exist_ok=True)
-
-          # JADX 失败时仍保留 APK 原始扫描结果，并在诊断中明确标记。
-          jadx_ok = False
-          try:
-              result = subprocess.run(
-                  ['/tmp/jadx/bin/jadx', '--no-res', '--threads-count', '2', '-d', str(decompiled), '--show-bad-code', str(apk)],
-                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=900
-              )
-              jadx_ok = result.returncode == 0
-              if not jadx_ok:
-                  print('JADX 未能完整反编译，继续使用原始 APK 扫描')
-          except Exception as exc:
-              print('JADX 执行异常：%s' % type(exc).__name__)
-
-          patterns = [
-              re.compile(rb"""["']id["']\s*:\s*["']([A-Za-z0-9_+/=-]{4,128})["'].{0,3000}?["']material["']\s*:\s*["']([A-Za-z0-9_+/=-]{40,128})["']""", re.S),
-              re.compile(rb"""["']material["']\s*:\s*["']([A-Za-z0-9_+/=-]{40,128})["'].{0,3000}?["']id["']\s*:\s*["']([A-Za-z0-9_+/=-]{4,128})["']""", re.S),
-          ]
           candidates = set()
           diagnostics = []
           scanned = 0
+          dex_reports = []
+
+          # DEX string_ids -> string_data_item，直接读取原始字符串池，不运行 JADX。
+          def read_uleb(data, pos):
+              value = shift = 0
+              for _ in range(5):
+                  if pos >= len(data):
+                      raise ValueError('ULEB 越界')
+                  byte = data[pos]
+                  pos += 1
+                  value |= (byte & 0x7f) << shift
+                  if not (byte & 0x80):
+                      return value, pos
+                  shift += 7
+              raise ValueError('ULEB 格式错误')
+
+          def dex_strings(data):
+              if len(data) < 0x70 or not data.startswith(b'dex\n'):
+                  return []
+              size = struct.unpack_from('<I', data, 0x38)[0]
+              off = struct.unpack_from('<I', data, 0x3c)[0]
+              if size > 2_000_000 or off + size * 4 > len(data):
+                  return []
+              result = []
+              for i in range(size):
+                  item_off = struct.unpack_from('<I', data, off + i * 4)[0]
+                  try:
+                      _, p = read_uleb(data, item_off)
+                      end = data.index(b'\x00', p)
+                      raw = data[p:end].replace(b'\xc0\x80', b'\x00')
+                      result.append(raw.decode('utf-8', errors='replace'))
+                  except Exception:
+                      result.append('')
+              return result
 
           def add_candidate(raw_id, raw_material):
               try:
                   ident = raw_id.decode('ascii') if isinstance(raw_id, bytes) else str(raw_id)
                   material = raw_material.decode('ascii') if isinstance(raw_material, bytes) else str(raw_material)
-                  ident = ident.replace(r'\/', '/')
-                  material = material.replace(r'\/', '/')
+                  ident = ident.replace(r'\/', '/').strip()
+                  material = material.replace(r'\/', '/').strip()
                   id_bytes = base64.b64decode(ident, validate=True)
                   material_bytes = base64.b64decode(material, validate=True)
-                  if id_bytes and len(material_bytes) == 32:
+                  if id_bytes and 16 <= len(id_bytes) <= 64 and len(material_bytes) == 32:
                       candidates.add((ident, material))
               except Exception:
                   pass
+
+          patterns = [
+              re.compile(rb"""["']id["']\s*:\s*["']([A-Za-z0-9_+/=-]{4,128})["'].{0,3000}?["']material["']\s*:\s*["']([A-Za-z0-9_+/=-]{40,128})["']""", re.S),
+              re.compile(rb"""["']material["']\s*:\s*["']([A-Za-z0-9_+/=-]{40,128})["'].{0,3000}?["']id["']\s*:\s*["']([A-Za-z0-9_+/=-]{4,128})["']""", re.S),
+          ]
 
           def inspect_blob(label, data):
               global scanned
               scanned += 1
               normalized = data.replace(b'\\/', b'/')
+              for pattern_index, pattern in enumerate(patterns):
+                  for match in pattern.finditer(normalized):
+                      if pattern_index == 0:
+                          add_candidate(match.group(1), match.group(2))
+                      else:
+                          add_candidate(match.group(2), match.group(1))
               id_hits = normalized.count(b'"id"') + normalized.count(b"'id'")
               material_hits = normalized.count(b'"material"') + normalized.count(b"'material'")
               if id_hits or material_hits:
                   diagnostics.append((label, id_hits, material_hits, len(data)))
 
-              variants = [normalized]
-              # JADX 输出的 Java 字符串可能把 JSON 引号转义为 \"，先增加去转义副本。
-              unescaped = normalized.replace(bytes([92, 34]), bytes([34]))
-              unescaped = unescaped.replace(b'\\u0022', b'"').replace(b'\\u0027', b"'")
-              if unescaped != normalized:
-                  variants.append(unescaped)
-              # 补扫 UTF-16LE/BE 字符串，覆盖 DEX/资源中的宽字符常量。
-              if b'\x00' in data:
-                  for enc in ('utf-16le', 'utf-16be'):
-                      try:
-                          variants.append(data.decode(enc, errors='ignore').encode('utf-8'))
-                      except Exception:
-                          pass
-
-              for blob in variants:
-                  for m in patterns[0].finditer(blob):
-                      add_candidate(m.group(1), m.group(2))
-                  for m in patterns[1].finditer(blob):
-                      add_candidate(m.group(2), m.group(1))
-
-                  # 同时解析完整 JSON 对象，避免字段间距/嵌套结构影响正则。
-                  try:
-                      obj = json.loads(blob.decode('utf-8'))
-                      if isinstance(obj, str):
-                          try:
-                              obj = json.loads(obj)
-                          except Exception:
-                              pass
-                      stack = [obj]
-                      while stack:
-                          item = stack.pop()
-                          if isinstance(item, dict):
-                              if 'id' in item and 'material' in item:
-                                  add_candidate(item['id'], item['material'])
-                              stack.extend(item.values())
-                          elif isinstance(item, list):
-                              stack.extend(item)
-                  except Exception:
-                      pass
-
-          with zipfile.ZipFile(apk) as z:
-              for info in z.infolist():
+          with zipfile.ZipFile(apk) as archive:
+              for info in archive.infolist():
                   if info.is_dir() or info.file_size > 80 * 1024 * 1024:
                       continue
                   try:
-                      inspect_blob('APK/' + info.filename, z.read(info))
+                      data = archive.read(info)
+                      inspect_blob('APK/' + info.filename, data)
+                      if re.fullmatch(r'classes\d*\.dex', Path(info.filename).name):
+                          strings = dex_strings(data)
+                          lower = [s.lower() for s in strings]
+                          id_keys = [i for i, s in enumerate(lower) if s in ('id', '"id"', "'id'")]
+                          material_keys = [i for i, s in enumerate(lower) if s in ('material', '"material"', "'material'")]
+                          # 字段和值可能被编译成独立常量；在字段附近寻找符合长度及解码长度的字符串。
+                          def b64_values(indices, expected):
+                              found = []
+                              for idx in indices:
+                                  for j in range(max(0, idx - 48), min(len(strings), idx + 49)):
+                                      value = strings[j].strip()
+                                      if not re.fullmatch(r'[A-Za-z0-9_+/=-]{4,128}', value):
+                                          continue
+                                      try:
+                                          decoded = base64.b64decode(value, validate=True)
+                                          if expected == 'material' and len(decoded) == 32:
+                                              found.append((j, value))
+                                          elif expected == 'id' and 16 <= len(decoded) <= 64:
+                                              found.append((j, value))
+                                      except Exception:
+                                          pass
+                              return found
+                          id_values = b64_values(id_keys, 'id')
+                          material_values = b64_values(material_keys, 'material')
+                          for mi, material in material_values:
+                              for ii, ident in id_values:
+                                  if abs(mi - ii) <= 160:
+                                      add_candidate(ident, material)
+                          dex_reports.append((info.filename, len(strings), len(id_keys), len(material_keys),
+                                              len(id_values), len(material_values)))
                   except Exception:
                       continue
 
-          # --no-res 模式只产生源码；跳过资源树，避免大量动画/图片文件淹没线索。
-          for path in decompiled.rglob('*.java'):
-              if not path.is_file() or path.stat().st_size > 20 * 1024 * 1024:
-                  continue
-              try:
-                  inspect_blob('JADX/' + str(path.relative_to(decompiled)), path.read_bytes())
-              except Exception:
-                  continue
-
-          # 优先显示 material 命中和源码文件；不让 assets 中大量普通 id 抢占日志。
-          diagnostics.sort(key=lambda row: (
-              row[2] == 0,
-              not row[0].endswith('.java'),
-              -row[2],
-              -row[1],
-              row[0]
-          ))
-          print('扫描诊断：JADX=%s；扫描文件数=%d；字段命中文件数=%d；有效候选组数=%d' %
-                ('成功' if jadx_ok else '未完成', scanned, len(diagnostics), len(candidates)))
-          for label, id_hits, material_hits, size in diagnostics[:100]:
+          print('DEX 定向扫描：' + ('；'.join(
+              '%s 字符串=%d id字段=%d material字段=%d id候选=%d material候选=%d' % row
+              for row in dex_reports
+          ) if dex_reports else '未发现可解析的 classes*.dex'))
+          print('扫描诊断：扫描文件数=%d；字段命中文件数=%d；有效候选组数=%d' %
+                (scanned, len(diagnostics), len(candidates)))
+          diagnostics.sort(key=lambda row: (-row[2], -row[1], row[0]))
+          for label, id_hits, material_hits, size in diagnostics[:40]:
               print('字段位置：%s | id命中=%d | material命中=%d | 文件大小=%d' %
                     (label, id_hits, material_hits, size))
-          if len(diagnostics) > 100:
-              print('其余字段命中文件：%d 个（已省略）' % (len(diagnostics) - 100))
 
           if len(candidates) != 1:
               raise SystemExit(
                   '未能唯一识别签名配置（符合格式的候选组数：%d）。'
-                  '请根据上方安全诊断判断配置是否动态获取或经过运行时解密。' % len(candidates)
+                  '本次已完成 APK 原始内容和 DEX 字符串池扫描；请依据诊断继续定位字段来源。' % len(candidates)
               )
 
           ident, material = next(iter(candidates))
@@ -235,7 +220,6 @@ jobs:
           out = Path('output')
           out.mkdir(exist_ok=True)
           (out / 'signing.json.enc').write_bytes(b'HGS1' + nonce + encrypted)
-
           Path('/tmp/signing.json').write_bytes(payload)
           with zipfile.ZipFile('/tmp/signing.zip', 'w', zipfile.ZIP_DEFLATED) as z:
               z.write('/tmp/signing.json', 'signing.json')
@@ -284,5 +268,4 @@ jobs:
       - name: 清理运行器临时明文
         if: always()
         run: |
-          rm -f /tmp/source.apk /tmp/signing.json /tmp/signing.zip /tmp/jadx.zip
-          rm -rf /tmp/jadx /tmp/jadx-out
+          rm -f /tmp/source.apk /tmp/signing.json /tmp/signing.zip
