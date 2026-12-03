@@ -73,6 +73,7 @@ jobs:
           SCRIPT_KEY: ${{ secrets.SCRIPT_KEY }}
         run: |
           set -euo pipefail
+          python -m pip install --disable-pip-version-check cryptography
           python - <<'PY'
           import base64, hashlib, json, os, secrets, zipfile, re
           from pathlib import Path
