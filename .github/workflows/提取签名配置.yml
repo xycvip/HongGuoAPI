@@ -1,4 +1,4 @@
-name: 提取并加密签名配置
+name: 审计当前 APK 签名实现
 
 on:
   workflow_dispatch:
@@ -10,21 +10,22 @@ on:
 
 permissions:
   contents: write
-  actions: write
+  actions: read
 
 concurrency:
-  group: extract-signing-config
+  group: audit-current-apk-signing
   cancel-in-progress: false
 
 jobs:
-  extract:
+  audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
       - name: 检出仓库
         uses: actions/checkout@v4
         with:
           ref: main
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: 准备 APK 地址
         id: source
@@ -32,7 +33,6 @@ jobs:
           INPUT_APK_URL: ${{ inputs.apk_url }}
         run: |
           set -euo pipefail
-          mkdir -p .github
           URL="$(printf '%s' "$INPUT_APK_URL" | xargs)"
           if [ -z "$URL" ] && [ -f .github/apk_source_url.txt ]; then
             URL="$(cat .github/apk_source_url.txt)"
@@ -45,11 +45,10 @@ jobs:
             https://*) ;;
             *) echo "::error::APK 地址必须使用 HTTPS"; exit 1 ;;
           esac
-          printf '%s' "$URL" > .github/apk_source_url.txt
           echo "url=$URL" >> "$GITHUB_OUTPUT"
-          echo "已确定 APK 下载地址（不在日志中显示）"
+          echo "已确定 APK 地址（不在日志中显示）"
 
-      - name: 下载 APK
+      - name: 下载并核验 APK
         env:
           APK_URL: ${{ steps.source.outputs.url }}
         run: |
@@ -58,195 +57,116 @@ jobs:
             --connect-timeout 30 --max-time 600 \
             "$APK_URL" -o /tmp/source.apk
           python - <<'PY'
-          import zipfile
-          if not zipfile.is_zipfile('/tmp/source.apk'):
-              raise SystemExit('下载内容不是有效 APK/ZIP 文件')
-          with zipfile.ZipFile('/tmp/source.apk') as z:
-              bad = z.testzip()
-              if bad:
-                  raise SystemExit('APK 压缩包损坏')
-          print('APK 下载完成')
-          PY
-
-      - name: 按签名配置协议解码并生成文件
-        env:
-          SCRIPT_KEY: ${{ secrets.SCRIPT_KEY }}
-        run: |
-          set -euo pipefail
-          python -m pip install --disable-pip-version-check cryptography
-          python - <<'PY'
-          import base64, hashlib, json, os, re, secrets, zipfile
+          import hashlib, json, zipfile
           from pathlib import Path
-          from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-          APP = b'8662'
-          report = {'method':'profileConfiguration-compatible','apk_entries_scanned':0,'base64_candidates':0,'decrypt_success':0,'protocol_matches':0,'valid_profiles':0,'candidate_locations':[]}
-
-          def rc4(data, key):
-              s=list(range(256)); j=0
-              for i in range(256):
-                  j=(j+s[i]+key[i%len(key)])&255
-                  s[i],s[j]=s[j],s[i]
-              i=j=0; out=bytearray()
-              for value in data:
-                  i=(i+1)&255; j=(j+s[i])&255; s[i],s[j]=s[j],s[i]
-                  out.append(value ^ s[(s[i]+s[j])&255])
-              return bytes(out)
-
-          def decode_config(encoded):
-              if len(encoded)>131072 or len(encoded)%4 or not re.fullmatch(r'(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?',encoded):
-                  raise ValueError('base64_format')
-              data=base64.b64decode(encoded,validate=True)
-              if len(data)<20 or (len(data)-4)%16: raise ValueError('outer_size')
-              prefix=data[:4]; key=hashlib.md5(APP+prefix+APP).digest()
-              dec=Cipher(algorithms.AES(key),modes.ECB()).decryptor()
-              padded=dec.update(data[4:])+dec.finalize()
-              pad=padded[-1]
-              if not 1<=pad<=16 or padded[-pad:]!=bytes([pad])*pad: raise ValueError('padding')
-              plain=padded[:-pad]
-              if len(plain)<8: raise ValueError('inner_frame')
-              head,tail=plain[:4],plain[-4:]
-              inner=rc4(plain[4:-4],hashlib.sha1(head+APP+prefix).digest())
-              mask=0
-              for v in prefix+head+tail: mask ^= v
-              return bytes(v^mask for v in inner[::-1])
-
-          def varint(buf,pos):
-              n=0
-              for i in range(10):
-                  if pos>=len(buf): raise ValueError('truncated_varint')
-                  v=buf[pos]; pos+=1
-                  if i==9 and v>1: raise ValueError('varint_overflow')
-                  n |= (v&127) << (7*i)
-                  if v<128: return n,pos
-              raise ValueError('bad_varint')
-
-          def fields(buf):
-              pos=0
-              while pos<len(buf):
-                  tag,pos=varint(buf,pos); f,w=tag>>3,tag&7
-                  if not f: raise ValueError('bad_tag')
-                  if w==0: v,pos=varint(buf,pos)
-                  elif w==2:
-                      size,pos=varint(buf,pos)
-                      if size>len(buf)-pos: raise ValueError('bad_length')
-                      v=buf[pos:pos+size]; pos+=size
-                  else: raise ValueError('bad_wire')
-                  yield f,w,v
-
-          def extract_profile(plain):
-              rows=list(fields(plain)); base={}
-              for f,w,v in rows:
-                  if f in (2,3,5): base[f]=v
-              if base.get(2)!=b'mssdk' or base.get(5)!=b'8662': raise ValueError('marker_mismatch')
-              ident=base.get(3)
-              if not isinstance(ident,bytes) or not 1<=len(ident)<=128: raise ValueError('bad_id')
-              keys=[]
-              for f,w,v in rows:
-                  if f==8:
-                      if w!=2: raise ValueError('bad_nested_wire')
-                      item={sf:sv for sf,sw,sv in fields(v) if sw==2}
-                      if item.get(1)==b'sign_key':
-                          keys.append(base64.b64decode(item.get(2,b'').decode('ascii'),validate=True))
-              if len(keys)!=1 or len(keys[0])!=32: raise ValueError('bad_sign_key')
-              return base64.b64encode(ident).decode(),base64.b64encode(keys[0]).decode()
-
-          # 连续 Base64 常量扫描覆盖 DEX string_data、assets、资源和其他 APK 条目。
-          pattern=re.compile(rb'(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{20,131070}={0,2}(?![A-Za-z0-9+/=])')
-          candidates={}
-          with zipfile.ZipFile('/tmp/source.apk') as apk:
-              for info in apk.infolist():
-                  if info.is_dir() or info.file_size>100*1024*1024: continue
-                  try: blob=apk.read(info)
-                  except Exception: continue
-                  report['apk_entries_scanned']+=1
-                  for m in pattern.finditer(blob):
-                      raw=m.group(0)
-                      if len(raw)>131072 or len(raw)%4: continue
-                      try:
-                          value=raw.decode('ascii'); decoded=base64.b64decode(value,validate=True)
-                          if len(decoded)>=20 and (len(decoded)-4)%16==0:
-                              candidates.setdefault(value,set()).add(info.filename)
-                      except Exception: pass
-          report['base64_candidates']=len(candidates)
-          valid={}
-          for encoded,locations in candidates.items():
-              try: plain=decode_config(encoded); report['decrypt_success']+=1
-              except Exception: continue
-              try:
-                  ident,material=extract_profile(plain); report['protocol_matches']+=1
-                  fp=hashlib.sha256((ident+':'+material).encode()).hexdigest()[:16]
-                  valid[fp]=(ident,material,sorted(locations))
-              except Exception: continue
-          report['valid_profiles']=len(valid)
-          report['candidate_locations']=[{'fingerprint':fp,'paths':paths[:12],'path_count':len(paths)} for fp,(_,_,paths) in valid.items()]
-          Path('/tmp/signing-diagnostics.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
-          if len(valid)!=1:
-              raise SystemExit('协议解码后未得到唯一签名配置（有效配置数=%d）；不使用旧 JS 值兜底，请查看诊断 artifact。'%len(valid))
-
-          _,(ident,material,_)=next(iter(valid.items()))
-          payload=(json.dumps({'id':ident,'material':material},separators=(',',':'))+'\n').encode()
-          secret=os.environ.get('SCRIPT_KEY','').strip()
-          if not secret: raise SystemExit('仓库未配置 SCRIPT_KEY')
-          key=hashlib.sha256(('HongGuoAPI/signing-config/v1:'+secret).encode()).digest()
-          nonce=secrets.token_bytes(12); encrypted=AESGCM(key).encrypt(nonce,payload,b'HGSC1')
-          out=Path('output'); out.mkdir(exist_ok=True)
-          (out/'signing.json.enc').write_bytes(b'HGS1'+nonce+encrypted)
-          Path('/tmp/signing.json').write_bytes(payload)
-          with zipfile.ZipFile('/tmp/signing.zip','w',zipfile.ZIP_DEFLATED) as z: z.write('/tmp/signing.json','signing.json')
-          print('协议解码、字段校验通过；加密文件和临时 ZIP 已生成，不输出敏感字段。')
+          p=Path('/tmp/source.apk')
+          if not zipfile.is_zipfile(p):
+              raise SystemExit('下载内容不是有效 APK/ZIP 文件')
+          with zipfile.ZipFile(p) as z:
+              bad=z.testzip()
+              if bad: raise SystemExit('APK 压缩包损坏')
+              dex=[x for x in z.namelist() if x.endswith('.dex')]
+              info={'apk_size':p.stat().st_size,'apk_sha256':hashlib.sha256(p.read_bytes()).hexdigest(),
+                    'dex_count':len(dex),'dex_files':dex,
+                    'package_metadata':[x for x in z.namelist() if x in ('AndroidManifest.xml','resources.arsc')]}
+          Path('/tmp/apk-audit.json').write_text(json.dumps(info,ensure_ascii=False,indent=2))
+          print(f"APK核验完成：{info['dex_count']} 个 DEX；SHA-256 已记录")
           PY
 
-      - name: 上传签名提取诊断报告
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: signing-diagnostics-${{ github.run_id }}
-          path: /tmp/signing-diagnostics.json
-          if-no-files-found: ignore
-          retention-days: 1
-
-      - name: 提交加密文件和默认 APK 地址
+      - name: 安装反编译工具
         run: |
           set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add output/signing.json.enc .github/apk_source_url.txt
-          if git diff --cached --quiet; then
-            echo "加密文件无变化，跳过提交"
-          else
-            git commit -m "chore: 更新加密签名配置 [skip ci]"
-            git push origin HEAD:main
-          fi
-
-      - name: 上传 5 分钟临时明文 ZIP
-        id: upload
-        uses: actions/upload-artifact@v4
-        with:
-          name: signing-${{ github.run_id }}
-          path: /tmp/signing.zip
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: 5 分钟后删除临时 ZIP
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          echo "临时 ZIP 已上传；将在 300 秒后清理"
-          sleep 300
-          if [ -n "$ARTIFACT_ID" ]; then
-            gh api --method DELETE "repos/$REPOSITORY/actions/artifacts/$ARTIFACT_ID"
-            echo "临时 ZIP 已清理"
-          else
-            echo "::error::未获取到 Artifact ID，无法执行自动清理"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq unzip
+          META="$(curl -fsSL https://api.github.com/repos/skylot/jadx/releases/latest)"
+          URL="$(printf '%s' "$META" | jq -r '.assets[] | select(.name | test("^jadx-[0-9.]+\\.zip$")) | .browser_download_url' | head -n 1)"
+          if [ -z "$URL" ] || [ "$URL" = "null" ]; then
+            echo "::error::无法获取 JADX 发布包"
             exit 1
           fi
+          curl -fsSL "$URL" -o /tmp/jadx.zip
+          mkdir -p /tmp/jadx-bin
+          unzip -q /tmp/jadx.zip -d /tmp/jadx-bin
+          chmod +x /tmp/jadx-bin/bin/jadx
+          /tmp/jadx-bin/bin/jadx --version
 
-      - name: 清理运行器临时明文
+      - name: 反编译当前 APK（限时）
+        id: decompile
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          mkdir -p /tmp/current-apk-source
+          timeout 1200s /tmp/jadx-bin/bin/jadx \
+            --no-res --no-debug-info --show-bad-code --threads-count 4 \
+            --output-dir /tmp/current-apk-source /tmp/source.apk \
+            > /tmp/jadx.log 2>&1
+          CODE=$?
+          echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
+          tail -n 40 /tmp/jadx.log || true
+          if [ "$CODE" -eq 124 ]; then
+            echo "JADX 达到 20 分钟上限；保留部分反编译结果供诊断"
+          elif [ "$CODE" -ne 0 ]; then
+            echo "JADX 未完整完成；将继续整理已有结果"
+          else
+            echo "当前 APK 反编译完成"
+          fi
+          exit 0
+
+      - name: 分析当前 APK 的真实签名调用链
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, re
+          from pathlib import Path
+
+          root=Path('/tmp/current-apk-source')
+          terms=re.compile(r'x-medusa|x-gorgon|x-khronos|sign_key|signature|signing|medusa|argus|helios|gorgon|material|profile|mssdk|8662|encrypt|decrypt|secret|token',re.I)
+          redact=re.compile(r'(?i)([A-Za-z0-9+/]{48,}={0,2}|[0-9a-f]{64,})')
+          ranked=[]
+          scanned=0
+          if root.exists():
+              for p in root.rglob('*.java'):
+                  scanned+=1
+                  try: lines=p.read_text(errors='replace').splitlines()
+                  except Exception: continue
+                  hits=[i for i,line in enumerate(lines) if terms.search(line)]
+                  if not hits: continue
+                  score=sum(5 if re.search(r'x-medusa|sign_key|medusa|mssdk',lines[i],re.I) else 2 for i in hits)
+                  excerpts=[]
+                  used=set()
+                  for i in hits[:30]:
+                      lo=max(0,i-2); hi=min(len(lines),i+3)
+                      for j in range(lo,hi):
+                          if j not in used:
+                              excerpts.append({'line':j+1,'text':redact.sub('[REDACTED_LONG_VALUE]',lines[j][:500])})
+                              used.add(j)
+                  ranked.append({'class_file':str(p.relative_to(root)),'score':score,
+                                 'hit_count':len(hits),'excerpts':excerpts[:100]})
+          ranked.sort(key=lambda x:(-x['score'],-x['hit_count'],x['class_file']))
+          report=json.loads(Path('/tmp/apk-audit.json').read_text())
+          report.update({'analysis_mode':'current-apk-static-callchain-audit',
+                         'old_js_protocol_used':False,'legacy_profile_fallback_used':False,
+                         'decompiled_java_files_scanned':scanned,
+                         'candidate_class_count':len(ranked),
+                         'candidate_classes':ranked[:100]})
+          Path('/tmp/apk-audit.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
+          print(f"扫描 {scanned} 个反编译类，发现 {len(ranked)} 个签名/加解密候选类")
+          print("本轮只审计当前 APK 的实际代码，不按旧 JS 协议认定配置，不生成或覆盖签名文件。")
+          PY
+
+      - name: 上传当前 APK 审计报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: current-apk-signing-audit-${{ github.run_id }}
+          path: |
+            /tmp/apk-audit.json
+            /tmp/jadx.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: 清理 APK 和反编译临时文件
         if: always()
         run: |
-          rm -f /tmp/source.apk /tmp/signing.json /tmp/signing.zip
+          rm -f /tmp/source.apk /tmp/jadx.zip
+          rm -rf /tmp/current-apk-source /tmp/jadx-bin
