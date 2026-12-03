@@ -144,6 +144,11 @@ jobs:
                   diagnostics.append((label, id_hits, material_hits, len(data)))
 
               variants = [normalized]
+              # JADX 输出的 Java 字符串可能把 JSON 引号转义为 \"，先增加去转义副本。
+              unescaped = normalized.replace(bytes([92, 34]), bytes([34]))
+              unescaped = unescaped.replace(b'\\u0022', b'"').replace(b'\\u0027', b"'")
+              if unescaped != normalized:
+                  variants.append(unescaped)
               # 补扫 UTF-16LE/BE 字符串，覆盖 DEX/资源中的宽字符常量。
               if b'\x00' in data:
                   for enc in ('utf-16le', 'utf-16be'):
@@ -161,6 +166,11 @@ jobs:
                   # 同时解析完整 JSON 对象，避免字段间距/嵌套结构影响正则。
                   try:
                       obj = json.loads(blob.decode('utf-8'))
+                      if isinstance(obj, str):
+                          try:
+                              obj = json.loads(obj)
+                          except Exception:
+                              pass
                       stack = [obj]
                       while stack:
                           item = stack.pop()
