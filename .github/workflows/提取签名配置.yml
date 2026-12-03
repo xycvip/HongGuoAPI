@@ -314,9 +314,6 @@ jobs:
               raise SystemExit("配置字段长度校验失败，拒绝生成")
 
           signing={
-            'method':'profileConfiguration-compatible',
-            'appid':'8662',
-            'sdk_version':'v04.10.03-ml-android',
             'id':p['id'],
             'material':p['material']
           }
