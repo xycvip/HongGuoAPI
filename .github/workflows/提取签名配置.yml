@@ -274,4 +274,6 @@ jobs:
 
       - name: 清理运行器临时明文
         if: always()
-        run: rm -f /tmp/source.apk /tmp/signing.json /tmp/signing.zip
+        run: |
+          rm -f /tmp/source.apk /tmp/signing.json /tmp/signing.zip /tmp/jadx.zip
+          rm -rf /tmp/jadx /tmp/jadx-out
