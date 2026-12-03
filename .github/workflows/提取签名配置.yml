@@ -9,7 +9,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
   actions: read
 
 concurrency:
@@ -121,7 +121,7 @@ jobs:
 
           root=Path('/tmp/current-apk-source')
           terms=re.compile(r'x-medusa|x-gorgon|x-khronos|sign_key|signature|signing|medusa|argus|helios|gorgon|material|profile|mssdk|8662|encrypt|decrypt|secret|token',re.I)
-          redact=re.compile(r'(?i)([A-Za-z0-9+/]{48,}={0,2}|[0-9a-f]{64,})')
+          redact=re.compile(r'(?i)([A-Za-z0-9+/]{24,}={0,2}|[0-9a-f]{32,})')
           ranked=[]
           scanned=0
           if root.exists():
