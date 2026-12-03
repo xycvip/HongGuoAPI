@@ -295,7 +295,7 @@ jobs:
           test -n "$SCRIPT_KEY" || { echo "::error::缺少 SCRIPT_KEY Secret"; exit 1; }
           python -m pip install --quiet pycryptodome
           python - <<'PY'
-          import base64, hashlib, json, os, zipfile
+          import base64, hashlib, json, os
           from pathlib import Path
           from Crypto.Cipher import AES
 
@@ -339,8 +339,6 @@ jobs:
           out=Path('output/signing.json.enc')
           out.parent.mkdir(parents=True,exist_ok=True)
           out.write_text(json.dumps(envelope,ensure_ascii=False,indent=2)+'\n')
-          with zipfile.ZipFile('/tmp/signing.zip','w',zipfile.ZIP_DEFLATED) as archive:
-              archive.write('/tmp/signing.json','signing.json')
           PY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -358,7 +356,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: signing.zip
-          path: /tmp/signing.zip
+          path: /tmp/signing.json
           if-no-files-found: error
           retention-days: 1
 
@@ -387,4 +385,4 @@ jobs:
       - name: 清理 APK 和反编译临时文件
         if: always()
         run: |
-          rm -f /tmp/source.apk /tmp/signing-profile-private.json /tmp/signing.json /tmp/signing.zip
+          rm -f /tmp/source.apk /tmp/signing-profile-private.json /tmp/signing.json
