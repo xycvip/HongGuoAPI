@@ -9,8 +9,8 @@ on:
         type: string
 
 permissions:
-  contents: read
-  actions: read
+  contents: write
+  actions: write
 
 concurrency:
   group: audit-current-apk-signing
@@ -249,6 +249,94 @@ jobs:
           p.write_text(json.dumps(r,ensure_ascii=False,indent=2))
           PY
 
+      - name: 唯一配置校验、加密并提交仓库
+        if: success()
+        env:
+          SCRIPT_KEY: ${{ secrets.SCRIPT_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test -n "$SCRIPT_KEY" || { echo "::error::缺少 SCRIPT_KEY Secret"; exit 1; }
+          python -m pip install --quiet pycryptodome
+          python - <<'PY'
+          import base64, hashlib, json, os, zipfile
+          from pathlib import Path
+          from Crypto.Cipher import AES
+          report=json.loads(Path('/tmp/signing-profile-candidates.json').read_text())
+          profiles=report.get('profiles', [])
+          # 同一组参数可能在 APK 内重复出现；按参数内容去重，位置仍保留在扫描报告中。
+          unique={}
+          for p in profiles:
+              key=(p.get('id'),p.get('material'))
+              unique.setdefault(key,p)
+          if len(unique)!=1:
+              raise SystemExit(f"有效配置必须唯一；当前去重后为 {len(unique)} 组，拒绝生成/覆盖")
+          p=next(iter(unique.values()))
+          if p.get('id_length',0)<1 or p.get('id_length',0)>128 or p.get('material_length')!=32:
+              raise SystemExit("配置字段长度校验失败，拒绝生成")
+          signing={
+            'method':'profileConfiguration-compatible',
+            'appid':'8662',
+            'sdk_version':'v04.10.03-ml-android',
+            'id':p['id'],
+            'material':p['material'],
+            'apk_entry':p.get('apk_entry'),
+            'byte_offset':p.get('byte_offset'),
+            'candidate_sha256':p.get('candidate_sha256')
+          }
+          raw=(json.dumps(signing,ensure_ascii=False,indent=2)+'\\n').encode()
+          Path('/tmp/signing.json').write_bytes(raw)
+          key=hashlib.sha256(os.environ['SCRIPT_KEY'].encode()).digest()
+          nonce=os.urandom(12)
+          aad=b'HongGuoAPI/signing-profile/v1'
+          cipher=AES.new(key,AES.MODE_GCM,nonce=nonce,mac_len=16)
+          cipher.update(aad)
+          encrypted,tag=cipher.encrypt_and_digest(raw)
+          envelope={
+            'version':1,'algorithm':'AES-256-GCM',
+            'aad':base64.b64encode(aad).decode(),
+            'nonce':base64.b64encode(nonce).decode(),
+            'ciphertext':base64.b64encode(encrypted).decode(),
+            'tag':base64.b64encode(tag).decode()
+          }
+          out=Path('output/signing.json.enc')
+          out.parent.mkdir(parents=True,exist_ok=True)
+          out.write_text(json.dumps(envelope,ensure_ascii=False,indent=2)+'\\n')
+          with zipfile.ZipFile('/tmp/signing.zip','w',zipfile.ZIP_DEFLATED) as z:
+              z.write('/tmp/signing.json','signing.json')
+          print("已生成唯一签名配置：output/signing.json.enc；临时包 signing.zip")
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add output/signing.json.enc
+          git commit -m "更新 APK 签名配置加密文件"
+          git push origin HEAD:main
+
+      - name: 上传明文 ZIP（120 秒后自动删除）
+        id: plaintext
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: signing.zip
+          path: /tmp/signing.zip
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: 120 秒后删除明文 Artifact
+        if: always() && steps.plaintext.outputs.artifact-id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.plaintext.outputs.artifact-id }}
+        run: |
+          set -euo pipefail
+          sleep 120
+          curl --fail --silent --show-error \\
+            -X DELETE \\
+            -H "Authorization: Bearer $GH_TOKEN" \\
+            -H "Accept: application/vnd.github+json" \\
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID"
+          echo "明文 ZIP Artifact 已在 120 秒后删除"
+
       - name: 上传当前 APK 审计报告
         if: always()
         uses: actions/upload-artifact@v4
@@ -257,10 +345,11 @@ jobs:
           path: |
             /tmp/apk-audit.json
             /tmp/signing-profile-candidates.json
+            /tmp/signing.zip
           if-no-files-found: ignore
           retention-days: 7
 
       - name: 清理 APK 和反编译临时文件
         if: always()
         run: |
-          rm -f /tmp/source.apk
+          rm -f /tmp/source.apk /tmp/signing.zip /tmp/signing.json
