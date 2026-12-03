@@ -1,4 +1,4 @@
-name: 增量提取 APK 签名配置
+name: APK 签名协议变化诊断
 
 on:
   workflow_dispatch:
@@ -9,8 +9,7 @@ on:
         type: string
 
 permissions:
-  contents: write
-  actions: write
+  contents: read
 
 concurrency:
   group: audit-current-apk-signing
@@ -100,9 +99,10 @@ jobs:
           from Crypto.Cipher import AES
 
           APP=b'8662'
-          report={'method':'profileConfiguration-compatible','apk_entries_scanned':0,
+          report={'method':'known-profileConfiguration-protocol-diagnostic','apk_entries_scanned':0,
                   'base64_candidates':0,'decrypt_success':0,'protocol_matches':0,
-                  'valid_profiles':0,'candidate_locations':[],'profiles':[]}
+                  'valid_profiles':0,'candidate_locations':[],'profiles':[],
+                  'failure_reasons':{},'proto_shape_samples':[]}
 
           def rc4(data,key):
               s=list(range(256)); j=0
@@ -164,23 +164,41 @@ jobs:
               rows=list(fields(plain)); base={}
               for field,wire,value in rows:
                   if field in (2,3,5): base[field]=value
-              # 字段 5 是 length-delimited 的字符串 b'8662'，不能按整数 8662 判断。
+              # 仅验证结构；不把 id/material 内容写入任何文件或日志。
               if base.get(2)!=b'mssdk' or base.get(5)!=b'8662':
                   raise ValueError('marker_mismatch')
               ident=base.get(3)
               if not isinstance(ident,bytes) or not 1<=len(ident)<=128:
                   raise ValueError('bad_id')
-              keys=[]
+              materials=[]
               for field,wire,value in rows:
                   if field==8:
                       if wire!=2: raise ValueError('bad_nested_wire')
                       item={sub_field:sub_value for sub_field,sub_wire,sub_value in fields(value)
                             if sub_wire==2}
                       if item.get(1)==b'sign_key':
-                          keys.append(base64.b64decode(item.get(2,b'').decode('ascii'),validate=True))
-              if len(keys)!=1 or len(keys[0])!=32:
+                          materials.append(base64.b64decode(item.get(2,b'').decode('ascii'),validate=True))
+              if len(materials)!=1 or len(materials[0])!=32:
                   raise ValueError('bad_sign_key')
-              return ident,keys[0]
+              material=materials[0]
+              return {
+                  'id_length':len(ident),
+                  'material_length':len(material),
+                  'id_sha256':hashlib.sha256(ident).hexdigest(),
+                  'material_sha256':hashlib.sha256(material).hexdigest(),
+                  'profile_fingerprint':hashlib.sha256(ident+b':'+material).hexdigest()[:20]
+              }
+
+          def record_failure(exc):
+              reason=str(exc) or type(exc).__name__
+              report['failure_reasons'][reason]=report['failure_reasons'].get(reason,0)+1
+
+          def shape_of(plain):
+              try:
+                  return [{'field':f,'wire':w,'length':len(v) if isinstance(v,bytes) else None}
+                          for f,w,v in fields(plain)]
+              except Exception:
+                  return []
 
           # 使用之前成功版本的候选边界与长度筛选，避免把 APK 中所有长 Base64 字符串都当配置。
           pattern=re.compile(rb'(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{20,131070}={0,2}(?![A-Za-z0-9+/=])')
@@ -207,23 +225,29 @@ jobs:
               try:
                   plain=decode_config(encoded)
                   report['decrypt_success']+=1
-              except Exception:
+              except Exception as exc:
+                  record_failure(exc)
                   continue
               try:
-                  ident,material=extract_profile(plain)
+                  profile=extract_profile(plain)
                   report['protocol_matches']+=1
-                  ident64=base64.b64encode(ident).decode()
-                  material64=base64.b64encode(material).decode()
-                  fingerprint=hashlib.sha256((ident64+':'+material64).encode()).hexdigest()[:16]
+                  fingerprint=profile['profile_fingerprint']
                   valid.setdefault(fingerprint,{
-                      'id':ident64,'material':material64,
-                      'id_length':len(ident),'material_length':len(material),
-                      'apk_entry':sorted(locations)[0],'byte_offset':None,
+                      **profile,
+                      'apk_entry':sorted(locations)[0],
                       'candidate_sha256':hashlib.sha256(encoded.encode()).hexdigest(),
                       'locations':sorted(locations)
                   })
-              except Exception:
-                  continue
+              except Exception as exc:
+                  record_failure(exc)
+                  if len(report['proto_shape_samples'])<12:
+                      shape=shape_of(plain)
+                      if shape:
+                          report['proto_shape_samples'].append({
+                              'shape':shape,
+                              'shape_sha256':hashlib.sha256(
+                                  json.dumps(shape,sort_keys=True).encode()).hexdigest()
+                          })
 
           report['valid_profiles']=len(valid)
           report['profiles']=[{k:v for k,v in item.items() if k!='locations'}
@@ -235,11 +259,10 @@ jobs:
           ]
           Path('/tmp/signing-profile-candidates.json').write_text(
               json.dumps(report,ensure_ascii=False,indent=2))
-          print('APK 条目：%d；Base64 候选：%d；成功解密：%d；协议匹配：%d；唯一配置组：%d' % (
+          print('APK 条目：%d；Base64 候选：%d；成功解密：%d；结构匹配：%d；有效结构组：%d' % (
               report['apk_entries_scanned'],report['base64_candidates'],
               report['decrypt_success'],report['protocol_matches'],report['valid_profiles']))
-          for item in report['profiles']:
-              print('有效配置位置：%s；参数值不写入日志' % item['apk_entry'])
+          print('失败阶段统计：'+json.dumps(report['failure_reasons'],ensure_ascii=False,sort_keys=True))
           PY
           python /tmp/scan_signing_profile.py
           python - <<'PY'
@@ -253,94 +276,6 @@ jobs:
               'protocol_matches','valid_profiles','candidate_locations')}
           audit.write_text(json.dumps(data,ensure_ascii=False,indent=2))
           PY
-
-      - name: 唯一配置校验、加密并提交仓库
-        if: success()
-        env:
-          SCRIPT_KEY: ${{ secrets.SCRIPT_KEY }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          test -n "$SCRIPT_KEY" || { echo "::error::缺少 SCRIPT_KEY Secret"; exit 1; }
-          python -m pip install --quiet pycryptodome
-          python - <<'PY'
-          import base64, hashlib, json, os, zipfile
-          from pathlib import Path
-          from Crypto.Cipher import AES
-          report=json.loads(Path('/tmp/signing-profile-candidates.json').read_text())
-          profiles=report.get('profiles', [])
-          # 同一组参数可能在 APK 内重复出现；按参数内容去重，位置仍保留在扫描报告中。
-          unique={}
-          for p in profiles:
-              key=(p.get('id'),p.get('material'))
-              unique.setdefault(key,p)
-          if len(unique)!=1:
-              raise SystemExit(f"有效配置必须唯一；当前去重后为 {len(unique)} 组，拒绝生成/覆盖")
-          p=next(iter(unique.values()))
-          if p.get('id_length',0)<1 or p.get('id_length',0)>128 or p.get('material_length')!=32:
-              raise SystemExit("配置字段长度校验失败，拒绝生成")
-          signing={
-            'method':'profileConfiguration-compatible',
-            'appid':'8662',
-            'sdk_version':'v04.10.03-ml-android',
-            'id':p['id'],
-            'material':p['material'],
-            'apk_entry':p.get('apk_entry'),
-            'byte_offset':p.get('byte_offset'),
-            'candidate_sha256':p.get('candidate_sha256')
-          }
-          raw=(json.dumps(signing,ensure_ascii=False,indent=2)+'\n').encode()
-          Path('/tmp/signing.json').write_bytes(raw)
-          key=hashlib.sha256(os.environ['SCRIPT_KEY'].encode()).digest()
-          nonce=os.urandom(12)
-          aad=b'HongGuoAPI/signing-profile/v1'
-          cipher=AES.new(key,AES.MODE_GCM,nonce=nonce,mac_len=16)
-          cipher.update(aad)
-          encrypted,tag=cipher.encrypt_and_digest(raw)
-          envelope={
-            'version':1,'algorithm':'AES-256-GCM',
-            'aad':base64.b64encode(aad).decode(),
-            'nonce':base64.b64encode(nonce).decode(),
-            'ciphertext':base64.b64encode(encrypted).decode(),
-            'tag':base64.b64encode(tag).decode()
-          }
-          out=Path('output/signing.json.enc')
-          out.parent.mkdir(parents=True,exist_ok=True)
-          out.write_text(json.dumps(envelope,ensure_ascii=False,indent=2)+'\n')
-          with zipfile.ZipFile('/tmp/signing.zip','w',zipfile.ZIP_DEFLATED) as z:
-              z.write('/tmp/signing.json','signing.json')
-          print("已生成唯一签名配置：output/signing.json.enc；临时包 signing.zip")
-          PY
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add output/signing.json.enc
-          git commit -m "更新 APK 签名配置加密文件"
-          git push origin HEAD:main
-
-      - name: 上传明文 ZIP（120 秒后自动删除）
-        id: plaintext
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: signing.zip
-          path: /tmp/signing.zip
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: 120 秒后删除明文 Artifact
-        if: always() && steps.plaintext.outputs.artifact-id != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_ID: ${{ steps.plaintext.outputs.artifact-id }}
-        run: |
-          set -euo pipefail
-          sleep 120
-          curl --fail --silent --show-error \
-            -X DELETE \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID"
-          echo "明文 ZIP Artifact 已在 120 秒后删除"
 
       - name: 上传当前 APK 审计报告
         if: always()
@@ -356,4 +291,4 @@ jobs:
       - name: 清理 APK 和反编译临时文件
         if: always()
         run: |
-          rm -f /tmp/source.apk /tmp/signing.zip /tmp/signing.json
+          rm -f /tmp/source.apk
