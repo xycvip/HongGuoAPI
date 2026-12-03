@@ -207,15 +207,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
-      - name: 上传签名提取诊断报告
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: signing-diagnostics-${{ github.run_id }}
-          path: /tmp/signing-diagnostics.json
-          if-no-files-found: ignore
-          retention-days: 1
-
       - name: 提交加密文件和默认 APK 地址
         run: |
           set -euo pipefail
