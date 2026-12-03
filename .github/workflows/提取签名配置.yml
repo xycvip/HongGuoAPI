@@ -70,7 +70,7 @@ jobs:
 
       - name: 提取并生成加密文件与临时明文 ZIP
         env:
-          SCRIPT_KEY: \${{ secrets.SCRIPT_KEY }}
+          SCRIPT_KEY: ${{ secrets.SCRIPT_KEY }}
         run: |
           set -euo pipefail
           python -m pip install --disable-pip-version-check cryptography
@@ -126,7 +126,7 @@ jobs:
                   material = material.replace(r'\/', '/').strip()
                   id_bytes = base64.b64decode(ident, validate=True)
                   material_bytes = base64.b64decode(material, validate=True)
-                  if id_bytes and 16 <= len(id_bytes) <= 64 and len(material_bytes) == 32:
+                  if id_bytes and 1 <= len(id_bytes) <= 64 and len(material_bytes) == 32:
                       candidates.add((ident, material))
               except Exception:
                   pass
@@ -175,7 +175,7 @@ jobs:
                                           decoded = base64.b64decode(value, validate=True)
                                           if expected == 'material' and len(decoded) == 32:
                                               found.append((j, value))
-                                          elif expected == 'id' and 16 <= len(decoded) <= 64:
+                                          elif expected == 'id' and 1 <= len(decoded) <= 64:
                                               found.append((j, value))
                                       except Exception:
                                           pass
