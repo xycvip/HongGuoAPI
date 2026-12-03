@@ -284,7 +284,7 @@ jobs:
             'byte_offset':p.get('byte_offset'),
             'candidate_sha256':p.get('candidate_sha256')
           }
-          raw=(json.dumps(signing,ensure_ascii=False,indent=2)+'\\n').encode()
+          raw=(json.dumps(signing,ensure_ascii=False,indent=2)+'\n').encode()
           Path('/tmp/signing.json').write_bytes(raw)
           key=hashlib.sha256(os.environ['SCRIPT_KEY'].encode()).digest()
           nonce=os.urandom(12)
@@ -301,7 +301,7 @@ jobs:
           }
           out=Path('output/signing.json.enc')
           out.parent.mkdir(parents=True,exist_ok=True)
-          out.write_text(json.dumps(envelope,ensure_ascii=False,indent=2)+'\\n')
+          out.write_text(json.dumps(envelope,ensure_ascii=False,indent=2)+'\n')
           with zipfile.ZipFile('/tmp/signing.zip','w',zipfile.ZIP_DEFLATED) as z:
               z.write('/tmp/signing.json','signing.json')
           print("已生成唯一签名配置：output/signing.json.enc；临时包 signing.zip")
@@ -345,7 +345,6 @@ jobs:
           path: |
             /tmp/apk-audit.json
             /tmp/signing-profile-candidates.json
-            /tmp/signing.zip
           if-no-files-found: ignore
           retention-days: 7
 
