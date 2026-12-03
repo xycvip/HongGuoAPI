@@ -186,7 +186,7 @@ jobs:
               raise SystemExit('协议解码后未得到唯一签名配置（有效配置数=%d）；不使用旧 JS 值兜底，请查看诊断 artifact。'%len(valid))
 
           _,(ident,material,_)=next(iter(valid.items()))
-          payload=(json.dumps({'id':ident,'material':material},separators=(',',':'))+'\\n').encode()
+          payload=(json.dumps({'id':ident,'material':material},separators=(',',':'))+'\n').encode()
           secret=os.environ.get('SCRIPT_KEY','').strip()
           if not secret: raise SystemExit('仓库未配置 SCRIPT_KEY')
           key=hashlib.sha256(('HongGuoAPI/signing-config/v1:'+secret).encode()).digest()
