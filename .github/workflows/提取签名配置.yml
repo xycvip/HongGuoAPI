@@ -81,8 +81,8 @@ jobs:
           apk = Path('/tmp/source.apk')
           candidates = []
           patterns = [
-              re.compile(rb"[\"']id[\"']\\s*:\\s*[\"']([A-Za-z0-9_+/=-]{4,128})[\"'].{0,1200}?[\"']material[\"']\\s*:\\s*[\"']([A-Za-z0-9_+/=-]{40,128})[\"']", re.S),
-              re.compile(rb"[\"']material[\"']\\s*:\\s*[\"']([A-Za-z0-9_+/=-]{40,128})[\"'].{0,1200}?[\"']id[\"']\\s*:\\s*[\"']([A-Za-z0-9_+/=-]{4,128})[\"']", re.S),
+              re.compile(rb"[\"']id[\"']\s*:\s*[\"']([A-Za-z0-9_+/=-]{4,128})[\"'].{0,1200}?[\"']material[\"']\s*:\s*[\"']([A-Za-z0-9_+/=-]{40,128})[\"']", re.S),
+              re.compile(rb"[\"']material[\"']\s*:\s*[\"']([A-Za-z0-9_+/=-]{40,128})[\"'].{0,1200}?[\"']id[\"']\s*:\s*[\"']([A-Za-z0-9_+/=-]{4,128})[\"']", re.S),
           ]
           with zipfile.ZipFile(apk) as z:
               for info in z.infolist():
@@ -111,7 +111,7 @@ jobs:
               raise SystemExit('未能唯一识别签名配置（符合格式的候选组数：%d）。请确认 APK 内包含可直接读取的配置。' % len(valid))
 
           ident, material = next(iter(valid))
-          payload = (json.dumps({'id': ident, 'material': material}, separators=(',', ':')) + '\\n').encode()
+          payload = (json.dumps({'id': ident, 'material': material}, separators=(',', ':')) + '\n').encode()
           secret = os.environ.get('SCRIPT_KEY', '').strip()
           if not secret:
               raise SystemExit('仓库未配置 SCRIPT_KEY')
