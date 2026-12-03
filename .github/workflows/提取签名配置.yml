@@ -113,7 +113,7 @@ jobs:
                       _, p = read_uleb(data, item_off)
                       end = data.index(b'\x00', p)
                       raw = data[p:end].replace(b'\xc0\x80', b'\x00')
-                      result.append(raw.decode('utf-8', errors='replace'))
+                      result.append((raw.decode('utf-8', errors='replace'), item_off))
                   except Exception:
                       result.append('')
               return result
@@ -160,23 +160,24 @@ jobs:
                       inspect_blob('APK/' + info.filename, data)
                       if re.fullmatch(r'classes\d*\.dex', Path(info.filename).name):
                           strings = dex_strings(data)
-                          lower = [s.lower() for s in strings]
-                          id_keys = [i for i, s in enumerate(lower) if s in ('id', '"id"', "'id'")]
-                          material_keys = [i for i, s in enumerate(lower) if s in ('material', '"material"', "'material'")]
+                          lower = [s.lower() for s, _ in strings]
+                          id_keys = [off for s, off in strings if s.lower() in ('id', '"id"', "'id'")]
+                          material_keys = [off for s, off in strings if s.lower() in ('material', '"material"', "'material'")]
                           # 字段和值可能被编译成独立常量；在字段附近寻找符合长度及解码长度的字符串。
-                          def b64_values(indices, expected):
+                          def b64_values(key_offsets, expected):
                               found = []
-                              for idx in indices:
-                                  for j in range(max(0, idx - 48), min(len(strings), idx + 49)):
-                                      value = strings[j].strip()
+                              for value, string_off in strings:
+                                  if not any(abs(string_off - key_off) <= 262144 for key_off in key_offsets):
+                                      continue
+                                  value = value.strip()
                                       if not re.fullmatch(r'[A-Za-z0-9_+/=-]{4,128}', value):
                                           continue
                                       try:
                                           decoded = base64.b64decode(value, validate=True)
                                           if expected == 'material' and len(decoded) == 32:
-                                              found.append((j, value))
+                                              found.append((string_off, value))
                                           elif expected == 'id' and 1 <= len(decoded) <= 64:
-                                              found.append((j, value))
+                                              found.append((string_off, value))
                                       except Exception:
                                           pass
                               return found
@@ -184,7 +185,7 @@ jobs:
                           material_values = b64_values(material_keys, 'material')
                           for mi, material in material_values:
                               for ii, ident in id_values:
-                                  if abs(mi - ii) <= 160:
+                                  if abs(mi - ii) <= 262144:
                                       add_candidate(ident, material)
                           dex_reports.append((info.filename, len(strings), len(id_keys), len(material_keys),
                                               len(id_values), len(material_values)))
