@@ -91,6 +91,8 @@ jobs:
                       continue
                   try:
                       data = z.read(info)
+                  # JSON 允许将 / 写成 \/；先还原，避免 Base64 字符串被正则截断
+                  data = data.replace(b'\\/', b'/')
                   except Exception:
                       continue
                   for m in patterns[0].finditer(data):
