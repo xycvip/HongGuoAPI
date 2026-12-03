@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       apk_url:
-        description: "APK 下载地址（首次必填，之后留空自动沿用上次地址）"
-        required: false
+        description: "APK 下载地址"
+        required: true
         type: string
 
 permissions:
@@ -34,11 +34,8 @@ jobs:
         run: |
           set -euo pipefail
           URL="$(printf '%s' "$INPUT_APK_URL" | xargs)"
-          if [ -z "$URL" ] && [ -f .github/apk_source_url.txt ]; then
-            URL="$(cat .github/apk_source_url.txt)"
-          fi
           if [ -z "$URL" ]; then
-            echo "::error::首次运行请填写 APK 下载地址"
+            echo "::error::APK 下载地址不能为空"
             exit 1
           fi
           case "$URL" in
@@ -183,6 +180,8 @@ jobs:
                   raise ValueError('bad_sign_key')
               material=materials[0]
               return {
+                  'id':base64.b64encode(ident).decode('ascii'),
+                  'material':base64.b64encode(material).decode('ascii'),
                   'id_length':len(ident),
                   'material_length':len(material),
                   'id_sha256':hashlib.sha256(ident).hexdigest(),
@@ -251,7 +250,16 @@ jobs:
                           })
 
           report['valid_profiles']=len(valid)
-          report['profiles']=[{k:v for k,v in item.items() if k!='locations'}
+          private_profiles=[{'id':item['id'],'material':item['material'],
+                             'id_length':item['id_length'],
+                             'material_length':item['material_length'],
+                             'apk_entry':item['apk_entry'],
+                             'candidate_sha256':item['candidate_sha256']}
+                            for item in valid.values()]
+          Path('/tmp/signing-profile-private.json').write_text(
+              json.dumps({'profiles':private_profiles},ensure_ascii=False,indent=2))
+          report['profiles']=[{k:v for k,v in item.items()
+                               if k not in ('locations','id','material')}
                               for item in valid.values()]
           report['candidate_locations']=[
               {'fingerprint':fp,'paths':item['locations'][:12],
@@ -278,6 +286,97 @@ jobs:
           audit.write_text(json.dumps(data,ensure_ascii=False,indent=2))
           PY
 
+      - name: 生成加密配置并提交到 output
+        if: success()
+        env:
+          SCRIPT_KEY: ${{ secrets.SCRIPT_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$SCRIPT_KEY" || { echo "::error::缺少 SCRIPT_KEY Secret"; exit 1; }
+          python -m pip install --quiet pycryptodome
+          python - <<'PY'
+          import base64, hashlib, json, os, zipfile
+          from pathlib import Path
+          from Crypto.Cipher import AES
+
+          source=json.loads(Path('/tmp/signing-profile-private.json').read_text())
+          profiles=source.get('profiles', [])
+          unique={(p.get('id'),p.get('material')):p for p in profiles}
+          if len(unique)!=1:
+              raise SystemExit(f"有效配置必须唯一；当前为 {len(unique)} 组，拒绝生成或覆盖")
+          p=next(iter(unique.values()))
+          try:
+              ident=base64.b64decode(p['id'],validate=True)
+              material=base64.b64decode(p['material'],validate=True)
+          except Exception as exc:
+              raise SystemExit("配置 Base64 校验失败") from exc
+          if not 1 <= len(ident) <= 128 or len(material)!=32:
+              raise SystemExit("配置字段长度校验失败，拒绝生成")
+
+          signing={
+            'method':'profileConfiguration-compatible',
+            'appid':'8662',
+            'sdk_version':'v04.10.03-ml-android',
+            'id':p['id'],
+            'material':p['material']
+          }
+          raw=(json.dumps(signing,ensure_ascii=False,indent=2)+'\\n').encode()
+          Path('/tmp/signing.json').write_bytes(raw)
+
+          key=hashlib.sha256(os.environ['SCRIPT_KEY'].encode('utf-8')).digest()
+          nonce=os.urandom(12)
+          aad=b'HongGuoAPI/signing-profile/v1'
+          cipher=AES.new(key,AES.MODE_GCM,nonce=nonce,mac_len=16)
+          cipher.update(aad)
+          ciphertext,tag=cipher.encrypt_and_digest(raw)
+          envelope={
+            'version':1,'algorithm':'AES-256-GCM',
+            'aad':base64.b64encode(aad).decode(),
+            'nonce':base64.b64encode(nonce).decode(),
+            'ciphertext':base64.b64encode(ciphertext).decode(),
+            'tag':base64.b64encode(tag).decode()
+          }
+          out=Path('output/signing.json.enc')
+          out.parent.mkdir(parents=True,exist_ok=True)
+          out.write_text(json.dumps(envelope,ensure_ascii=False,indent=2)+'\\n')
+          with zipfile.ZipFile('/tmp/signing.zip','w',zipfile.ZIP_DEFLATED) as archive:
+              archive.write('/tmp/signing.json','signing.json')
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add output/signing.json.enc
+          if git diff --cached --quiet; then
+            echo "加密配置无变化，跳过提交"
+          else
+            git commit -m "更新 APK 签名配置加密文件"
+            git push origin HEAD:main
+          fi
+
+      - name: 上传明文 ZIP（120 秒后自动删除）
+        id: plaintext
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: signing.zip
+          path: /tmp/signing.zip
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: 120 秒后删除明文 Artifact
+        if: always() && steps.plaintext.outputs.artifact-id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.plaintext.outputs.artifact-id }}
+        run: |
+          set -euo pipefail
+          sleep 120
+          curl --fail --silent --show-error \\
+            -X DELETE \\
+            -H "Authorization: Bearer $GH_TOKEN" \\
+            -H "Accept: application/vnd.github+json" \\
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID"
+          echo "明文 ZIP Artifact 已在 120 秒后删除"
+
       - name: 上传当前 APK 审计报告
         if: always()
         uses: actions/upload-artifact@v4
@@ -292,4 +391,4 @@ jobs:
       - name: 清理 APK 和反编译临时文件
         if: always()
         run: |
-          rm -f /tmp/source.apk
+          rm -f /tmp/source.apk /tmp/signing-profile-private.json /tmp/signing.json /tmp/signing.zip
