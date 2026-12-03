@@ -68,234 +68,146 @@ jobs:
           print('APK 下载完成')
           PY
 
-      - name: DEX 方法级诊断（不输出敏感值）
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          python -m pip install --disable-pip-version-check "androguard==4.1.3"
-          python - <<'PY'
-          import base64, hashlib, json, re, zipfile
-          from pathlib import Path
-          report = {"apk_entries": [], "dex_count": 0, "method_count": 0, "matched_methods": [], "errors": []}
-          hint_re = re.compile(r"material|secret|sign(?:ature)?|token|app.?key|device.?id|auth|encrypt|cipher|\bid\b", re.I)
-          b64_re = re.compile(r"^[A-Za-z0-9_+/=-]{4,512}$")
-          try:
-              from androguard.misc import AnalyzeAPK
-              apk, dex_list, analysis = AnalyzeAPK("/tmp/source.apk")
-              report["dex_count"] = len(dex_list)
-              methods = {}
-              for string_analysis in analysis.get_strings():
-                  value = string_analysis.get_value()
-                  for _, method in string_analysis.get_xref_from():
-                      key = (method.get_class_name(), method.get_name(), method.get_descriptor())
-                      methods.setdefault(key, []).append(value)
-              report["method_count"] = len(methods)
-              ranked = []
-              for signature, values in methods.items():
-                  unique = list(dict.fromkeys(str(v) for v in values))
-                  hints = sorted({m.group(0).lower() for v in unique for m in hint_re.finditer(v)})
-                  if not hints:
-                      continue
-                  candidates = []
-                  for value in unique:
-                      value = value.strip()
-                      if b64_re.fullmatch(value):
-                          try:
-                              raw = base64.b64decode(value, validate=True)
-                              if raw:
-                                  candidates.append({"chars": len(value), "decoded_bytes": len(raw),
-                                                     "sha256": hashlib.sha256(raw).hexdigest()[:12]})
-                          except Exception:
-                              pass
-                  score = (8 if any("material" in h for h in hints) else 0) + (4 if any("sign" in h for h in hints) else 0) + (2 if any("secret" in h or "key" in h for h in hints) else 0) + min(len(candidates), 10)
-                  if candidates or any(any(k in v.lower() for k in ("material", "signature", "sign_key", "secret")) for v in unique):
-                      ranked.append((score, signature, hints, candidates, len(unique)))
-              ranked.sort(key=lambda x: (-x[0], x[1]))
-              for score, signature, hints, candidates, string_count in ranked[:150]:
-                  report["matched_methods"].append({
-                      "class": signature[0], "method": signature[1], "descriptor": signature[2],
-                      "score": score, "hint_terms": hints, "string_count": string_count,
-                      "base64_candidates": candidates[:40]
-                  })
-              with zipfile.ZipFile("/tmp/source.apk") as z:
-                  for info in z.infolist():
-                      name=info.filename.lower()
-                      if name.endswith(".so") or any(x in name for x in ("assets/", "res/raw", "resources.arsc")):
-                          if info.file_size <= 40*1024*1024:
-                              data=z.read(info)
-                              lower=data.lower()
-                              terms=[t.decode() for t in (b"material",b"signature",b"sign_key",b"secret",b"app_key",b"token") if t in lower]
-                              if terms:
-                                  report["apk_entries"].append({"path":info.filename,"size":info.file_size,"terms":terms})
-          except Exception as e:
-              report["errors"].append(type(e).__name__ + ": " + str(e)[:300])
-          Path("/tmp/signing-diagnostics.json").write_text(json.dumps(report,ensure_ascii=False,indent=2))
-          print("DEX 方法级诊断完成：DEX=%d，方法=%d，重点方法=%d，资源命中文件=%d；不记录原始字段值" %
-                (report["dex_count"], report["method_count"], len(report["matched_methods"]), len(report["apk_entries"])))
-          if report["errors"]:
-              print("诊断异常：" + "; ".join(report["errors"]))
-          PY
-
-      - name: 提取并生成加密文件与临时明文 ZIP
+      - name: 按签名配置协议解码并生成文件
         env:
           SCRIPT_KEY: ${{ secrets.SCRIPT_KEY }}
         run: |
           set -euo pipefail
           python -m pip install --disable-pip-version-check cryptography
           python - <<'PY'
-          import base64, hashlib, json, os, secrets, struct, zipfile, re
+          import base64, hashlib, json, os, re, secrets, zipfile
           from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-          apk = Path('/tmp/source.apk')
-          candidates = set()
-          diagnostics = []
-          scanned = 0
-          dex_reports = []
+          APP = b'8662'
+          report = {'method':'profileConfiguration-compatible','apk_entries_scanned':0,'base64_candidates':0,'decrypt_success':0,'protocol_matches':0,'valid_profiles':0,'candidate_locations':[]}
 
-          # DEX string_ids -> string_data_item，直接读取原始字符串池，不运行 JADX。
-          def read_uleb(data, pos):
-              value = shift = 0
-              for _ in range(5):
-                  if pos >= len(data):
-                      raise ValueError('ULEB 越界')
-                  byte = data[pos]
-                  pos += 1
-                  value |= (byte & 0x7f) << shift
-                  if not (byte & 0x80):
-                      return value, pos
-                  shift += 7
-              raise ValueError('ULEB 格式错误')
+          def rc4(data, key):
+              s=list(range(256)); j=0
+              for i in range(256):
+                  j=(j+s[i]+key[i%len(key)])&255
+                  s[i],s[j]=s[j],s[i]
+              i=j=0; out=bytearray()
+              for value in data:
+                  i=(i+1)&255; j=(j+s[i])&255; s[i],s[j]=s[j],s[i]
+                  out.append(value ^ s[(s[i]+s[j])&255])
+              return bytes(out)
 
-          def dex_strings(data):
-              if len(data) < 0x70 or not data.startswith(b'dex\n'):
-                  return []
-              size = struct.unpack_from('<I', data, 0x38)[0]
-              off = struct.unpack_from('<I', data, 0x3c)[0]
-              if size > 2_000_000 or off + size * 4 > len(data):
-                  return []
-              result = []
-              for i in range(size):
-                  item_off = struct.unpack_from('<I', data, off + i * 4)[0]
-                  try:
-                      _, p = read_uleb(data, item_off)
-                      end = data.index(b'\x00', p)
-                      raw = data[p:end].replace(b'\xc0\x80', b'\x00')
-                      result.append((raw.decode('utf-8', errors='replace'), item_off))
-                  except Exception:
-                      result.append(('', item_off))
-              return result
+          def decode_config(encoded):
+              if len(encoded)>131072 or len(encoded)%4 or not re.fullmatch(r'(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?',encoded):
+                  raise ValueError('base64_format')
+              data=base64.b64decode(encoded,validate=True)
+              if len(data)<20 or (len(data)-4)%16: raise ValueError('outer_size')
+              prefix=data[:4]; key=hashlib.md5(APP+prefix+APP).digest()
+              dec=Cipher(algorithms.AES(key),modes.ECB()).decryptor()
+              padded=dec.update(data[4:])+dec.finalize()
+              pad=padded[-1]
+              if not 1<=pad<=16 or padded[-pad:]!=bytes([pad])*pad: raise ValueError('padding')
+              plain=padded[:-pad]
+              if len(plain)<8: raise ValueError('inner_frame')
+              head,tail=plain[:4],plain[-4:]
+              inner=rc4(plain[4:-4],hashlib.sha1(head+APP+prefix).digest())
+              mask=0
+              for v in prefix+head+tail: mask ^= v
+              return bytes(v^mask for v in inner[::-1])
 
-          def add_candidate(raw_id, raw_material):
+          def varint(buf,pos):
+              n=0
+              for i in range(10):
+                  if pos>=len(buf): raise ValueError('truncated_varint')
+                  v=buf[pos]; pos+=1
+                  if i==9 and v>1: raise ValueError('varint_overflow')
+                  n |= (v&127) << (7*i)
+                  if v<128: return n,pos
+              raise ValueError('bad_varint')
+
+          def fields(buf):
+              pos=0
+              while pos<len(buf):
+                  tag,pos=varint(buf,pos); f,w=tag>>3,tag&7
+                  if not f: raise ValueError('bad_tag')
+                  if w==0: v,pos=varint(buf,pos)
+                  elif w==2:
+                      size,pos=varint(buf,pos)
+                      if size>len(buf)-pos: raise ValueError('bad_length')
+                      v=buf[pos:pos+size]; pos+=size
+                  else: raise ValueError('bad_wire')
+                  yield f,w,v
+
+          def extract_profile(plain):
+              rows=list(fields(plain)); base={}
+              for f,w,v in rows:
+                  if f in (2,3,5): base[f]=v
+              if base.get(2)!=b'mssdk' or base.get(5)!=b'8662': raise ValueError('marker_mismatch')
+              ident=base.get(3)
+              if not isinstance(ident,bytes) or not 1<=len(ident)<=128: raise ValueError('bad_id')
+              keys=[]
+              for f,w,v in rows:
+                  if f==8:
+                      if w!=2: raise ValueError('bad_nested_wire')
+                      item={sf:sv for sf,sw,sv in fields(v) if sw==2}
+                      if item.get(1)==b'sign_key':
+                          keys.append(base64.b64decode(item.get(2,b'').decode('ascii'),validate=True))
+              if len(keys)!=1 or len(keys[0])!=32: raise ValueError('bad_sign_key')
+              return base64.b64encode(ident).decode(),base64.b64encode(keys[0]).decode()
+
+          # 连续 Base64 常量扫描覆盖 DEX string_data、assets、资源和其他 APK 条目。
+          pattern=re.compile(rb'(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{20,131070}={0,2}(?![A-Za-z0-9+/=])')
+          candidates={}
+          with zipfile.ZipFile('/tmp/source.apk') as apk:
+              for info in apk.infolist():
+                  if info.is_dir() or info.file_size>100*1024*1024: continue
+                  try: blob=apk.read(info)
+                  except Exception: continue
+                  report['apk_entries_scanned']+=1
+                  for m in pattern.finditer(blob):
+                      raw=m.group(0)
+                      if len(raw)>131072 or len(raw)%4: continue
+                      try:
+                          value=raw.decode('ascii'); decoded=base64.b64decode(value,validate=True)
+                          if len(decoded)>=20 and (len(decoded)-4)%16==0:
+                              candidates.setdefault(value,set()).add(info.filename)
+                      except Exception: pass
+          report['base64_candidates']=len(candidates)
+          valid={}
+          for encoded,locations in candidates.items():
+              try: plain=decode_config(encoded); report['decrypt_success']+=1
+              except Exception: continue
               try:
-                  ident = raw_id.decode('ascii') if isinstance(raw_id, bytes) else str(raw_id)
-                  material = raw_material.decode('ascii') if isinstance(raw_material, bytes) else str(raw_material)
-                  ident = ident.replace(r'\/', '/').strip()
-                  material = material.replace(r'\/', '/').strip()
-                  id_bytes = base64.b64decode(ident, validate=True)
-                  material_bytes = base64.b64decode(material, validate=True)
-                  if id_bytes and 1 <= len(id_bytes) <= 64 and len(material_bytes) == 32:
-                      candidates.add((ident, material))
-              except Exception:
-                  pass
+                  ident,material=extract_profile(plain); report['protocol_matches']+=1
+                  fp=hashlib.sha256((ident+':'+material).encode()).hexdigest()[:16]
+                  valid[fp]=(ident,material,sorted(locations))
+              except Exception: continue
+          report['valid_profiles']=len(valid)
+          report['candidate_locations']=[{'fingerprint':fp,'paths':paths[:12],'path_count':len(paths)} for fp,(_,_,paths) in valid.items()]
+          Path('/tmp/signing-diagnostics.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
+          if len(valid)!=1:
+              raise SystemExit('协议解码后未得到唯一签名配置（有效配置数=%d）；不使用旧 JS 值兜底，请查看诊断 artifact。'%len(valid))
 
-          patterns = [
-              re.compile(rb"""["']id["']\s*:\s*["']([A-Za-z0-9_+/=-]{4,128})["'].{0,3000}?["']material["']\s*:\s*["']([A-Za-z0-9_+/=-]{40,128})["']""", re.S),
-              re.compile(rb"""["']material["']\s*:\s*["']([A-Za-z0-9_+/=-]{40,128})["'].{0,3000}?["']id["']\s*:\s*["']([A-Za-z0-9_+/=-]{4,128})["']""", re.S),
-          ]
-
-          def inspect_blob(label, data):
-              global scanned
-              scanned += 1
-              normalized = data.replace(b'\\/', b'/')
-              for pattern_index, pattern in enumerate(patterns):
-                  for match in pattern.finditer(normalized):
-                      if pattern_index == 0:
-                          add_candidate(match.group(1), match.group(2))
-                      else:
-                          add_candidate(match.group(2), match.group(1))
-              id_hits = normalized.count(b'"id"') + normalized.count(b"'id'")
-              material_hits = normalized.count(b'"material"') + normalized.count(b"'material'")
-              if id_hits or material_hits:
-                  diagnostics.append((label, id_hits, material_hits, len(data)))
-
-          with zipfile.ZipFile(apk) as archive:
-              for info in archive.infolist():
-                  if info.is_dir() or info.file_size > 80 * 1024 * 1024:
-                      continue
-                  try:
-                      data = archive.read(info)
-                      inspect_blob('APK/' + info.filename, data)
-                      if re.fullmatch(r'classes\d*\.dex', Path(info.filename).name):
-                          strings = dex_strings(data)
-                          lower = [s.lower() for s, _ in strings]
-                          id_keys = [off for s, off in strings if s.lower() in ('id', '"id"', "'id'")]
-                          material_keys = [off for s, off in strings if s.lower() in ('material', '"material"', "'material'")]
-                          # 字段和值可能被编译成独立常量；在字段附近寻找符合长度及解码长度的字符串。
-                          def b64_values(key_offsets, expected):
-                              found = []
-                              for value, string_off in strings:
-                                  if not any(abs(string_off - key_off) <= 262144 for key_off in key_offsets):
-                                      continue
-                                  value = value.strip()
-                                  if not re.fullmatch(r'[A-Za-z0-9_+/=-]{4,128}', value):
-                                      continue
-                                  try:
-                                      decoded = base64.b64decode(value, validate=True)
-                                      if expected == 'material' and len(decoded) == 32:
-                                          found.append((string_off, value))
-                                      elif expected == 'id' and 1 <= len(decoded) <= 64:
-                                          found.append((string_off, value))
-                                  except Exception:
-                                      pass
-                              return found
-                          id_values = b64_values(id_keys, 'id')
-                          material_values = b64_values(material_keys, 'material')
-                          for mi, material in material_values:
-                              for ii, ident in id_values:
-                                  if abs(mi - ii) <= 262144:
-                                      add_candidate(ident, material)
-                          dex_reports.append((info.filename, len(strings), len(id_keys), len(material_keys),
-                                              len(id_values), len(material_values)))
-                  except Exception:
-                      continue
-
-          print('DEX 定向扫描：' + ('；'.join(
-              '%s 字符串=%d id字段=%d material字段=%d id候选=%d material候选=%d' % row
-              for row in dex_reports
-          ) if dex_reports else '未发现可解析的 classes*.dex'))
-          print('扫描诊断：扫描文件数=%d；字段命中文件数=%d；有效候选组数=%d' %
-                (scanned, len(diagnostics), len(candidates)))
-          diagnostics.sort(key=lambda row: (-row[2], -row[1], row[0]))
-          for label, id_hits, material_hits, size in diagnostics[:40]:
-              print('字段位置：%s | id命中=%d | material命中=%d | 文件大小=%d' %
-                    (label, id_hits, material_hits, size))
-
-          if len(candidates) != 1:
-              raise SystemExit(
-                  '未能唯一识别签名配置（符合格式的候选组数：%d）。'
-                  '本次已完成 APK 原始内容和 DEX 字符串池扫描；请依据诊断继续定位字段来源。' % len(candidates)
-              )
-
-          ident, material = next(iter(candidates))
-          payload = (json.dumps({'id': ident, 'material': material}, separators=(',', ':')) + '\n').encode()
-          secret = os.environ.get('SCRIPT_KEY', '').strip()
-          if not secret:
-              raise SystemExit('仓库未配置 SCRIPT_KEY')
-          key = hashlib.sha256(('HongGuoAPI/signing-config/v1:' + secret).encode()).digest()
-          nonce = secrets.token_bytes(12)
-          encrypted = AESGCM(key).encrypt(nonce, payload, b'HGSC1')
-
-          out = Path('output')
-          out.mkdir(exist_ok=True)
-          (out / 'signing.json.enc').write_bytes(b'HGS1' + nonce + encrypted)
+          _,(ident,material,_)=next(iter(valid.items()))
+          payload=(json.dumps({'id':ident,'material':material},separators=(',',':'))+'\\n').encode()
+          secret=os.environ.get('SCRIPT_KEY','').strip()
+          if not secret: raise SystemExit('仓库未配置 SCRIPT_KEY')
+          key=hashlib.sha256(('HongGuoAPI/signing-config/v1:'+secret).encode()).digest()
+          nonce=secrets.token_bytes(12); encrypted=AESGCM(key).encrypt(nonce,payload,b'HGSC1')
+          out=Path('output'); out.mkdir(exist_ok=True)
+          (out/'signing.json.enc').write_bytes(b'HGS1'+nonce+encrypted)
           Path('/tmp/signing.json').write_bytes(payload)
-          with zipfile.ZipFile('/tmp/signing.zip', 'w', zipfile.ZIP_DEFLATED) as z:
-              z.write('/tmp/signing.json', 'signing.json')
-          print('签名配置提取成功；已生成加密文件和临时 ZIP（字段值不写入日志）')
+          with zipfile.ZipFile('/tmp/signing.zip','w',zipfile.ZIP_DEFLATED) as z: z.write('/tmp/signing.json','signing.json')
+          print('协议解码、字段校验通过；加密文件和临时 ZIP 已生成，不输出敏感字段。')
           PY
 
-      - name: 上传 DEX 方法级诊断报告
+      - name: 上传签名提取诊断报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: signing-diagnostics-${{ github.run_id }}
+          path: /tmp/signing-diagnostics.json
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - name: 上传签名提取诊断报告
         if: always()
         uses: actions/upload-artifact@v4
         with:
