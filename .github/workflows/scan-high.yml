@@ -49,7 +49,7 @@ jobs:
           CALL_RANK: ${{ github.event.inputs.rank || '' }}
         run: node scripts/rank_seq.mjs
 
-      # 注册 N 台新身份 → 榜 rank 名第1集各拉一遍 → 只保留跨度=30s → 按首屏量降序 → 生成 new_id.json
+      # 注册 N 台新身份 → 榜 rank 名第1集各拉一遍 → 只保留跨度=30s → 按 rep 降序(相同按首屏) → 生成 new_id.json
       - name: 扫高发弹幕并排序
         env:
           RANK: ${{ steps.rankseq.outputs.rank }}

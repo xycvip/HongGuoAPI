@@ -8,13 +8,15 @@ import {loadCode,makeSandbox,LOOKS,resolveTarget,readFirstPage,maxRepeat,sleep} 
 //   SCAN_DELAY_MS —— 每台间隔（默认3000，规避注册接口限流）
 //   REG_BACKOFF_MS —— 注册失败重试的递增退避基数（默认4000：4s/8s/12s）
 // 流程：解析榜N名第1集 → 注册 N 台新身份各拉一遍 → 只保留跨度恰好30s（32s/64s/无数据都踢掉）
-//       → 按首屏量降序排名 → 输出 new_id.json（根目录）。
+//       → 按 rep 降序排名（同 rep 再按首屏量降序）→ 输出 new_id.json（根目录）。
 const KEEP_SPAN=Number(process.env.KEEP_SPAN||30);   // 只保留这个跨度档（默认30s）
 const RANK=Math.max(1,Number(process.env.RANK||1));
 process.env.RANK_INDEX=String(RANK-1);          // resolveTarget 用 0-based
 const TOTAL=Number(process.env.SCAN_COUNT||10);
 const DELAY=Number(process.env.SCAN_DELAY_MS||3000);
 const BACKOFF=Number(process.env.REG_BACKOFF_MS||4000);
+// 排名规则：rep 降序（焦点刷屏强度优先），同 rep 再按首屏量降序；无 rep 的历史记录沉底。
+const rankByRep=(a,b)=>((b.rep??-1)-(a.rep??-1))||((b.row1??0)-(a.row1??0));
 const code=loadCode();
 const look=LOOKS[0];
 fs.mkdirSync('data',{recursive:true});
@@ -38,7 +40,7 @@ if(!target.sid||!target.vid){
 }
 
 // ---- 2) 注册 TOTAL 台全新身份，每台在目标剧拉一遍 ----
-console.log(`\n规则: 注册 ${TOTAL} 台新身份 → 同一部剧同一集各拉一遍 → 只保留跨度=${KEEP_SPAN}s（其余踢掉）→ 首屏量降序排名\n`);
+console.log(`\n规则: 注册 ${TOTAL} 台新身份 → 同一部剧同一集各拉一遍 → 只保留跨度=${KEEP_SPAN}s（其余踢掉）→ rep 降序排名（同 rep 再按首屏）\n`);
 const rows=[];
 let consecFail=0; // 连续注册失败数：用于累积退避（限流越重等越久）
 for(let n=0;n<TOTAL;n++){
@@ -61,20 +63,21 @@ for(let n=0;n<TOTAL;n++){
   }
   consecFail=0;
   const fp=readFirstPage(sb.__dmMeta);
+  const rep=maxRepeat(items);
   rows.push({iid:dev.iid,device_id:dev.device_id,span:fp.span,row1:fp.row1,
-    count:items.length,rep:maxRepeat(items),
+    count:items.length,rep,
     targetSid:target.sid,targetTitle:target.title,scannedAt:new Date().toISOString()});
-  console.log(`  [${String(n+1).padStart(3)}/${TOTAL}] ${dev.iid} 跨度${String(fp.span).padStart(4)}s 首屏${String(fp.row1).padStart(4)} 实收${String(items.length).padStart(4)}`);
+  console.log(`  [${String(n+1).padStart(3)}/${TOTAL}] ${dev.iid} 跨度${String(fp.span).padStart(4)}s 首屏${String(fp.row1).padStart(4)} 实收${String(items.length).padStart(4)} rep${String(rep).padStart(4)}`);
   if(DELAY)await sleep(DELAY);
 }
 
-// ---- 3) 只保留跨度=KEEP_SPANs，其余按首屏量降序排名 ----
+// ---- 3) 只保留跨度=KEEP_SPANs，其余按 rep 降序（同 rep 再按首屏）排名 ----
 const dropped=rows.filter(r=>r.span!==KEEP_SPAN);
 const valid=rows.filter(r=>r.span===KEEP_SPAN);
-valid.sort((a,b)=>(b.row1??0)-(a.row1??0));
+valid.sort(rankByRep);
 valid.forEach((r,i)=>r.rank=i+1);
 const dropDist=dropped.reduce((m,r)=>{const k=r.span??'无';m[k]=(m[k]||0)+1;return m;},{});
-console.log(`\n测完 ${rows.length} 台 → 只保留跨度=${KEEP_SPAN}s，踢掉 ${dropped.length} 台，保留 ${valid.length} 台按首屏量降序排名`);
+console.log(`\n测完 ${rows.length} 台 → 只保留跨度=${KEEP_SPAN}s，踢掉 ${dropped.length} 台，保留 ${valid.length} 台按 rep 降序排名（同 rep 再按首屏）`);
 if(dropped.length)console.log(`踢掉跨度分布: ${JSON.stringify(dropDist)}`);
 
 // ---- 4) 增量写入 new_id.json（根目录）—— 用户要的最终产物 ----
@@ -89,13 +92,13 @@ const merged=[...byIid.values()];
 console.log(`增量合并: 原有 ${existing.length} 台 + 本次合格 ${valid.length} 台 → 去重后 ${merged.length} 台`);
 fs.writeFileSync(NEW_ID,JSON.stringify(merged,null,2));
 
-// 4b) 重新读取 new_id.json，按首屏量全局重排 rank（1..N），写回
+// 4b) 重新读取 new_id.json，按 rep 全局重排 rank（1..N），写回
 const reloaded=JSON.parse(fs.readFileSync(NEW_ID,'utf8'));
-reloaded.sort((a,b)=>(b.row1??0)-(a.row1??0));
+reloaded.sort(rankByRep);
 reloaded.forEach((r,i)=>r.rank=i+1);
 const newIds=reloaded;
 fs.writeFileSync(NEW_ID,JSON.stringify(newIds,null,2));
-console.log(`已按首屏量重新排名 → new_id.json 共 ${newIds.length} 台（rank 1..${newIds.length}）`);
+console.log(`已按 rep 重新排名 → new_id.json 共 ${newIds.length} 台（rank 1..${newIds.length}）`);
 
 // 明细数据（含跨度/rep/目标剧），便于溯源
 fs.writeFileSync('data/scan_new.json',JSON.stringify({
@@ -103,26 +106,27 @@ fs.writeFileSync('data/scan_new.json',JSON.stringify({
   scannedAt:new Date().toISOString(),
   kept:valid,dropped
 },null,2));
-// 兼容旧文件名
+// 兼容旧文件名 + rep 排名文件
 fs.writeFileSync('data/rank_by_row1.json',JSON.stringify(valid,null,2));
+fs.writeFileSync('data/rank_by_rep.json',JSON.stringify(valid,null,2));
 
 // 人类可读报告
 const pad=(v,n)=>String(v).padStart(n);
 let md=`# 扫高发弹幕结果（热播榜第 ${RANK} 名《${target.title}》${target.epTitle}）\n\n`;
 md+=`- 目标剧：${target.title} ${target.epTitle}（sid=${target.sid} vid=${target.vid}）\n`;
 md+=`- 注册 ${TOTAL} 台新身份，成功 ${rows.length} 台；只保留跨度=${KEEP_SPAN}s，踢掉 ${dropped.length} 台，保留 ${valid.length} 台\n`;
-md+=`- 规则：只保留跨度=${KEEP_SPAN}s（32s/64s/无数据都踢掉）→ 按首屏量 row1 从大到小排名（同一部剧同一集）\n`;
+md+=`- 规则：只保留跨度=${KEEP_SPAN}s（32s/64s/无数据都踢掉）→ 按 rep 从大到小排名（同 rep 再按首屏量 row1，同一部剧同一集）\n`;
 md+=`- 生成于 ${new Date().toISOString()}\n\n`;
-md+=`## 全局排名（new_id.json 同源，增量合并后按首屏降序，共 ${newIds.length} 台）\n\n`;
-md+=`| 排名 | iid | device_id | 首屏 | 实收 |\n|---|---|---|---|---|\n`;
-newIds.forEach(r=>{md+=`| ${r.rank} | ${r.iid} | ${r.device_id} | ${r.row1??'-'} | ${r.count??'-'} |\n`;});
+md+=`## 全局排名（new_id.json 同源，增量合并后按 rep 降序，共 ${newIds.length} 台）\n\n`;
+md+=`| 排名 | iid | device_id | rep | 首屏 | 实收 |\n|---|---|---|---|---|---|\n`;
+newIds.forEach(r=>{md+=`| ${r.rank} | ${r.iid} | ${r.device_id} | ${r.rep??'-'} | ${r.row1??'-'} | ${r.count??'-'} |\n`;});
 if(dropped.length){
   md+=`\n## 踢掉（跨度≠${KEEP_SPAN}s）\n\n| iid | 跨度 | 首屏 | 实收 |\n|---|---|---|---|\n`;
   dropped.forEach(r=>{md+=`| ${r.iid} | ${r.span??'无'}s | ${r.row1??'-'} | ${r.count} |\n`;});
 }
 fs.writeFileSync('data/scan_new.md',md);
 
-console.log(`\n产物: new_id.json（${newIds.length} 台，按首屏降序）、data/scan_new.json、data/scan_new.md`);
-console.log('\n=== TOP20 ===');
-console.log(pad('#',3)+' '+pad('iid',18)+' '+pad('首屏',5)+' '+pad('跨度',5)+' '+pad('实收',5)+' '+pad('rep',4));
-valid.slice(0,20).forEach(r=>console.log(pad(r.rank,3)+' '+pad(r.iid,18)+' '+pad(r.row1,5)+' '+pad(r.span+'s',5)+' '+pad(r.count,5)+' '+pad(r.rep,4)));
+console.log(`\n产物: new_id.json（${newIds.length} 台，按 rep 降序）、data/scan_new.json、data/scan_new.md`);
+console.log('\n=== TOP20（按 rep 降序）===');
+console.log(pad('#',3)+' '+pad('iid',18)+' '+pad('rep',4)+' '+pad('首屏',5)+' '+pad('跨度',5)+' '+pad('实收',5));
+valid.slice(0,20).forEach(r=>console.log(pad(r.rank,3)+' '+pad(r.iid,18)+' '+pad(r.rep,4)+' '+pad(r.row1,5)+' '+pad(r.span+'s',5)+' '+pad(r.count,5)));

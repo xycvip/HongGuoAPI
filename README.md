@@ -1,18 +1,19 @@
 # 高发弹幕身份扫描工作流（GitHub Actions）
 
 包含两条独立工作流：
-1. **扫高发弹幕身份**：找出能稳定拿到"焦点弹幕"的高发身份，按首屏量排名。
+1. **扫高发弹幕身份**：找出能稳定拿到"焦点弹幕"的高发身份，按 rep 排名（同 rep 再按首屏量）。
 2. **首页检测异常排查**：检测设备身份是否会导致首页找剧分类不可用（盒子端报"官方找剧分类暂不可用"）。
 
 ## 规则（2026-12-12 最终版）
 
-**只用跨度恰好 30s 的身份 → 每个身份在同一部剧同一集拉一遍 → 读首屏量 `row1` → 从大到小排名。**
+**只用跨度恰好 30s 的身份 → 每个身份在同一部剧同一集拉一遍 → 读 `rep`（同一句弹幕在 10 秒内的最大重复次数）→ 从大到小排名；rep 相同时再按首屏量 `row1` 从大到小排。**
 
 - **跨度硬门槛 = 30s**：服务端给每个身份锁死一个窗口粒度，30s 档翻满 6 页覆盖全时间轴、下发最强。32s/64s/无数据档全部踢掉（64s 只翻 3 页、首屏虚高但实收低）。
-- 首屏量 `row1` 是服务端按设备身份分配的每页配额，决定实收（`total ≈ row1 × 页数`），也就决定了质量强弱——所以它就是排名指标。
-- 不设首屏固定阈值（不用 150/60/97）、不用标杆均值、不按 rep。
-- **跨剧不可比**：`row1` 跟剧走（榜5中位63、榜1中位9、榜11中位4），所以排名必须在同一部剧同一集下进行。换剧要重扫重排。
-- `rep`、`count` 只作记录展示，不参与排名。
+- **`rep` 是排名主指标**：rep 反映焦点刷屏强度（同一句话 10 秒内反复刷的次数），能区分"刷屏型"和"长尾型"身份——刷屏型 rep 可达数百甚至上百，长尾型仅个位数。rep 越高越靠前。
+- **首屏量 `row1` 是次级指标**：仅当 rep 相同时才用 row1 排先后（rep 是离散档位，并列多，用 row1 做次级区分）。row1 也是每个身份在同一部剧下服务端分配的每页配额。
+- 不设固定阈值（不用 150/60/97）、不用标杆均值。
+- **跨剧不可比**：rep 和 row1 都跟剧走（同一身份换剧数值完全不同），所以排名必须在同一部剧同一集下进行。换剧要重扫重排。
+- `count` 只作记录展示，不参与排名。
 
 ## 核心流程（扫描工作流 scan_new.mjs）
 
@@ -22,13 +23,13 @@
 3. 逐台拉取  每台在该剧同一集各拉一遍
               记录：首屏 row1、跨度 span、实收 count、rep
 4. 过滤      只保留跨度=30s（32s/64s/无数据都踢掉）
-5. 排名      其余身份按 row1 从大到小排序
+5. 排名      其余身份按 rep 从大到小排序（rep 相同再按 row1）
 6. 输出      根目录 new_id.json + data/scan_new.json/.md
 ```
 
 **关键设计**：
-- **只读首屏即可**：`row1` 在第一页响应里就有，一次请求即可排名，成本低、不易触发限流。
-- **同剧同集是前提**：不同剧的 `row1` 绝对值不同，跨剧排名无意义。
+- **rep 需拉全页计算**：rep 是"同一句在 10 秒内最大重复次数"，需拉完所有页的弹幕才能算准，无法只读首屏——这是按 rep 排名与旧版按首屏排名的最大区别。
+- **同剧同集是前提**：不同剧的 rep / `row1` 绝对值都不同，跨剧排名无意义。
 - **固定指纹**：只用一套 Edge UA（`os:android`，改 `os:windows` 会被 `aid=8662` 注册接口拒绝）。
 
 ## 首页检测异常排查（第二条工作流）
@@ -72,7 +73,7 @@
 | `rank` | 1（记住上次填的值） | 热播榜第几名（1-based，可填 2 / 3 / 4）。GitHub 输入框原生记住上次手动填的数字并预填；手动填的值还会写入 `rank_seq.json` 持久化。定时运行/留空时读取序号 |
 | `scan_count` | 10 | 注册多少台全新设备身份 |
 
-流程：**读取/记住排行榜序号**（`scripts/rank_seq.mjs`：手动填则写回 `rank_seq.json`，定时/留空则读取）→ 注册 `scan_count` 台全新身份 → 在「热播榜第 rank 名第1集」各拉一遍 → 只保留跨度=30s → **与已有 `new_id.json` 按 iid 去重增量合并** → **重新读取并按首屏量全局重排 rank** → 写回根目录 **`new_id.json`**（`[{iid,device_id,row1,count,rank}, ...]`，可直接用于设备身份池，多余字段 App 忽略）。底层 `SCAN_DELAY_MS=3000`、`REG_BACKOFF_MS=4000`、`KEEP_SPAN=30` 写在 yml 里，不暴露为输入。注册失败会递增退避重试并记录接口返回，规避 Actions 出口 IP 限流。
+流程：**读取/记住排行榜序号**（`scripts/rank_seq.mjs`：手动填则写回 `rank_seq.json`，定时/留空则读取）→ 注册 `scan_count` 台全新身份 → 在「热播榜第 rank 名第1集」各拉一遍 → 只保留跨度=30s → **与已有 `new_id.json` 按 iid 去重增量合并** → **重新读取并按 rep 降序全局重排 rank（rep 相同按首屏 row1）** → 写回根目录 **`new_id.json`**（`[{iid,device_id,row1,count,rep,rank}, ...]`，可直接用于设备身份池，多余字段 App 忽略）。底层 `SCAN_DELAY_MS=3000`、`REG_BACKOFF_MS=4000`、`KEEP_SPAN=30` 写在 yml 里，不暴露为输入。注册失败会递增退避重试并记录接口返回，规避 Actions 出口 IP 限流。
 
 > 序号存普通 JSON（`rank_seq.json`，含 `{rank}`），**不写 `.github/workflows/`**——`GITHUB_TOKEN` 无权改 workflow 文件，写会 403。输入框"记住上次值"由 GitHub 表单原生实现，序号文件负责定时运行读取与持久化。
 
@@ -109,9 +110,9 @@
 .github/workflows/check-home.yml  # 首页检测：定时+手动触发，两个输入(use_device_pool/rank_n)
 scripts/lib.mjs                   # 公共库：目标解析、指纹注入、首屏读取、rep、首页四类校验
 scripts/fetch_js.mjs              # 从 HongGuoAPI 仓库在线拉取 main.br → 解压为 main.js（对齐 decrypt.yml）
-scripts/scan_new.mjs              # 扫高发主脚本：注册N台→只留30s→按首屏降序→生成 new_id.json
-new_id.json                       # 扫高发产物（根目录）：[{iid,device_id,row1,count,rank}, ...] 按首屏降序
-data/scan_new.json/.md            # 扫高发明细数据 + 可读报告
+scripts/scan_new.mjs              # 扫高发主脚本：注册N台→只留30s→按rep降序(相同按首屏)→生成 new_id.json
+new_id.json                       # 扫高发产物（根目录）：[{iid,device_id,row1,count,rep,rank}, ...] 按rep降序
+data/scan_new.json/.md            # 扫高发明细数据 + 可读报告（含 data/rank_by_rep.json）
 scripts/scan.mjs / merge.mjs      # 旧版：扫已有清单排名（保留备查，工作流已改用 scan_new.mjs）
 scripts/check_home.mjs            # 首页检测：复现 discoveryTab 四类校验→揪坏身份，支持只测前N名
 scripts/merge_to_device_pool.mjs  # 仅扫 new_id：合格身份增量写入 device_pool.json（去重）+ 删除 new_id.json
