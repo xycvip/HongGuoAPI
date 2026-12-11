@@ -1,0 +1,71 @@
+name: 扫高发弹幕身份
+
+on:
+  workflow_dispatch:
+    inputs:
+      rank:
+        description: '热播榜第几名（默认 1，可填 2 / 3 / 4）'
+        required: false
+        default: '1'
+      scan_count:
+        description: '注册多少台设备（默认 10）'
+        required: false
+        default: '10'
+  # 定时：每天 UTC 00:00（北京时间 08:00），按默认参数跑
+  schedule:
+    - cron: '0 0 * * *'
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # 从 HongGuoAPI 仓库在线拉取加密脚本 main.br，按仓库 decrypt.yml 的方式解密解压为 main.js。
+      # 需要设置 repository secret：SCRIPT_KEY（9位数字，HongGuoAPI 仓库同一个脚本密钥）。
+      - name: 在线拉取并解压 main.js
+        env:
+          SCRIPT_KEY: ${{ secrets.SCRIPT_KEY }}
+          JS_MANIFEST_URL: https://raw.githubusercontent.com/xycvip/HongGuoAPI/main/index.json
+        run: |
+          if [ -z "${{ secrets.SCRIPT_KEY }}" ]; then
+            echo "::error::未配置 secrets.SCRIPT_KEY（9位数字脚本密钥，与 HongGuoAPI 仓库相同）"
+            exit 1
+          fi
+          node scripts/fetch_js.mjs
+          echo "main.js 大小: $(wc -c < main.js) bytes"
+
+      # 注册 N 台新身份 → 榜 rank 名第1集各拉一遍 → 只保留跨度=30s → 按首屏量降序 → 生成 new_id.json
+      - name: 扫高发弹幕并排序
+        env:
+          RANK: ${{ github.event.inputs.rank || '1' }}
+          SCAN_COUNT: ${{ github.event.inputs.scan_count || '10' }}
+          KEEP_SPAN: '30'
+          SCAN_DELAY_MS: '300'
+        run: node scripts/scan_new.mjs
+
+      - name: 提交结果
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add new_id.json data/
+          if git diff --staged --quiet; then
+            echo "无变化，跳过提交"
+          else
+            git commit -m "chore: 更新高发身份 new_id.json $(date -u +%Y-%m-%d)"
+            git push
+          fi
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: new-id
+          path: |
+            new_id.json
+            data/

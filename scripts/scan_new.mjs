@@ -1,0 +1,101 @@
+import fs from 'node:fs'; import vm from 'node:vm';
+import {loadCode,makeSandbox,LOOKS,resolveTarget,readFirstPage,maxRepeat,sleep} from './lib.mjs';
+
+// 「扫高发弹幕」工作流主脚本（注册全新身份版）
+// 参数：
+//   RANK       —— 热播榜名次，1-based（默认1，可填 2/3/4）
+//   SCAN_COUNT —— 注册设备台数（默认10）
+//   SCAN_DELAY_MS —— 每台间隔（默认300）
+// 流程：解析榜N名第1集 → 注册 N 台新身份各拉一遍 → 只保留跨度恰好30s（32s/64s/无数据都踢掉）
+//       → 按首屏量降序排名 → 输出 new_id.json（根目录）。
+const KEEP_SPAN=Number(process.env.KEEP_SPAN||30);   // 只保留这个跨度档（默认30s）
+const RANK=Math.max(1,Number(process.env.RANK||1));
+process.env.RANK_INDEX=String(RANK-1);          // resolveTarget 用 0-based
+const TOTAL=Number(process.env.SCAN_COUNT||10);
+const DELAY=Number(process.env.SCAN_DELAY_MS||300);
+const code=loadCode();
+const look=LOOKS[0];
+fs.mkdirSync('data',{recursive:true});
+
+// ---- 1) 目标：热播榜第 RANK 名第1集 ----
+console.log(`解析目标: 热播榜第 ${RANK} 名 第1集 ...`);
+let target;
+try{
+  target=await resolveTarget(code);
+}catch(e){
+  console.error(`目标解析失败: ${e.message}`);
+  target={rank:RANK,sid:'',vid:'',title:`热播榜第${RANK}名`,epTitle:'第1集',error:e.message};
+}
+console.log(`目标: 热播榜第${target.rank}名《${target.title}》${target.epTitle}  sid=${target.sid} vid=${target.vid}`);
+fs.writeFileSync('data/target.json',JSON.stringify({...target,resolvedAt:new Date().toISOString()},null,2));
+
+if(!target.sid||!target.vid){
+  console.error('未拿到有效 sid/vid，无法扫描');
+  fs.writeFileSync('new_id.json','[]');
+  process.exit(1);
+}
+
+// ---- 2) 注册 TOTAL 台全新身份，每台在目标剧拉一遍 ----
+console.log(`\n规则: 注册 ${TOTAL} 台新身份 → 同一部剧同一集各拉一遍 → 只保留跨度=${KEEP_SPAN}s（其余踢掉）→ 首屏量降序排名\n`);
+const rows=[];
+for(let n=0;n<TOTAL;n++){
+  let sb,items=[],dev={};
+  for(let a=0;a<4;a++){
+    sb=makeSandbox(look); vm.createContext(sb);
+    try{vm.runInContext(code,sb,{filename:'main.js'});}catch(e){continue;}
+    try{items=(await sb.HongguoAPI.danmaku(target.sid,target.vid,0,180000)).items||[];}catch(e){}
+    dev=sb.__hongguoCachedDevice||{};
+    if(dev.iid&&items.length)break;
+  }
+  if(!dev.iid){console.log(`  [${n+1}/${TOTAL}] 注册失败，跳过`);if(DELAY)await sleep(DELAY);continue;}
+  const fp=readFirstPage(sb.__dmMeta);
+  rows.push({iid:dev.iid,device_id:dev.device_id,span:fp.span,row1:fp.row1,
+    count:items.length,rep:maxRepeat(items),
+    targetSid:target.sid,targetTitle:target.title,scannedAt:new Date().toISOString()});
+  console.log(`  [${String(n+1).padStart(3)}/${TOTAL}] ${dev.iid} 跨度${String(fp.span).padStart(4)}s 首屏${String(fp.row1).padStart(4)} 实收${String(items.length).padStart(4)}`);
+  if(DELAY)await sleep(DELAY);
+}
+
+// ---- 3) 只保留跨度=KEEP_SPANs，其余按首屏量降序排名 ----
+const dropped=rows.filter(r=>r.span!==KEEP_SPAN);
+const valid=rows.filter(r=>r.span===KEEP_SPAN);
+valid.sort((a,b)=>(b.row1??0)-(a.row1??0));
+valid.forEach((r,i)=>r.rank=i+1);
+const dropDist=dropped.reduce((m,r)=>{const k=r.span??'无';m[k]=(m[k]||0)+1;return m;},{});
+console.log(`\n测完 ${rows.length} 台 → 只保留跨度=${KEEP_SPAN}s，踢掉 ${dropped.length} 台，保留 ${valid.length} 台按首屏量降序排名`);
+if(dropped.length)console.log(`踢掉跨度分布: ${JSON.stringify(dropDist)}`);
+
+// ---- 4) 输出 new_id.json（根目录）—— 用户要的最终产物 ----
+// 按首屏降序：[{iid,device_id,row1,count,rank}, ...]
+const newIds=valid.map(r=>({iid:r.iid,device_id:r.device_id,row1:r.row1,count:r.count,rank:r.rank}));
+fs.writeFileSync('new_id.json',JSON.stringify(newIds,null,2));
+
+// 明细数据（含跨度/rep/目标剧），便于溯源
+fs.writeFileSync('data/scan_new.json',JSON.stringify({
+  target,rank:RANK,scanCount:TOTAL,
+  scannedAt:new Date().toISOString(),
+  kept:valid,dropped
+},null,2));
+// 兼容旧文件名
+fs.writeFileSync('data/rank_by_row1.json',JSON.stringify(valid,null,2));
+
+// 人类可读报告
+const pad=(v,n)=>String(v).padStart(n);
+let md=`# 扫高发弹幕结果（热播榜第 ${RANK} 名《${target.title}》${target.epTitle}）\n\n`;
+md+=`- 目标剧：${target.title} ${target.epTitle}（sid=${target.sid} vid=${target.vid}）\n`;
+md+=`- 注册 ${TOTAL} 台新身份，成功 ${rows.length} 台；只保留跨度=${KEEP_SPAN}s，踢掉 ${dropped.length} 台，保留 ${valid.length} 台\n`;
+md+=`- 规则：只保留跨度=${KEEP_SPAN}s（32s/64s/无数据都踢掉）→ 按首屏量 row1 从大到小排名（同一部剧同一集）\n`;
+md+=`- 生成于 ${new Date().toISOString()}\n\n`;
+md+=`## 排名（new_id.json 同源，按首屏降序）\n\n`;
+md+=`| 排名 | iid | device_id | 首屏 | 实收 | rep |\n|---|---|---|---|---|---|\n`;
+valid.forEach(r=>{md+=`| ${r.rank} | ${r.iid} | ${r.device_id} | ${r.row1??'-'} | ${r.count} | ${r.rep} |\n`;});
+if(dropped.length){
+  md+=`\n## 踢掉（跨度≠${KEEP_SPAN}s）\n\n| iid | 跨度 | 首屏 | 实收 |\n|---|---|---|---|\n`;
+  dropped.forEach(r=>{md+=`| ${r.iid} | ${r.span??'无'}s | ${r.row1??'-'} | ${r.count} |\n`;});
+}
+fs.writeFileSync('data/scan_new.md',md);
+
+console.log(`\n产物: new_id.json（${newIds.length} 台，按首屏降序）、data/scan_new.json、data/scan_new.md`);
+console.log('\n=== TOP20 ===');
+console.log(pad('#',3)+' '+pad('iid',18)+' '+pad('首屏',5)+' '+pad('跨度',5)+' '+pad('实收',5)+' '+pad('rep',4));
+valid.slice(0,20).forEach(r=>console.log(pad(r.rank,3)+' '+pad(r.iid,18)+' '+pad(r.row1,5)+' '+pad(r.span+'s',5)+' '+pad(r.count,5)+' '+pad(r.rep,4)));

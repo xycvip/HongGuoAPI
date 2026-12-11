@@ -1,0 +1,104 @@
+name: 首页检测异常排查
+
+on:
+  workflow_dispatch:
+    inputs:
+      use_device_pool:
+        description: '勾选=检测 device_pool.json；不勾选=检测 new_id.json'
+        type: boolean
+        required: false
+        default: false
+      rank_n:
+        description: '只检测排名≤N（扫 new_id.json 时必填；扫 device_pool.json 可留空=全部）'
+        required: false
+        default: ''
+  # 定时：每天 UTC 00:30（北京时间 08:30），错开高发扫描。定时按默认参数跑（不勾=扫 new_id.json）。
+  schedule:
+    - cron: '30 0 * * *'
+
+permissions:
+  contents: write
+
+jobs:
+  check-home:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # 参数校验：扫 new_id.json（不勾选 device_pool）时，排名 N 必填，否则终止。
+      - name: 校验参数
+        env:
+          USE_DEVICE: ${{ github.event.inputs.use_device_pool || 'false' }}
+          RANK_N: ${{ github.event.inputs.rank_n || '' }}
+        run: |
+          if [ "$USE_DEVICE" != "true" ]; then
+            if [ -z "$RANK_N" ]; then
+              echo "::error::扫描 new_id.json 时必须填写排名 N（rank_n）；不填不让运行。"
+              exit 1
+            fi
+            case "$RANK_N" in
+              ''|*[!0-9]*) echo "::error::排名 N 必须是正整数，当前值: $RANK_N"; exit 1;;
+            esac
+            if [ "$RANK_N" -lt 1 ]; then echo "::error::排名 N 必须 ≥1"; exit 1; fi
+            echo "参数OK: 扫 new_id.json，只检测排名 ≤ $RANK_N"
+          else
+            echo "参数OK: 扫 device_pool.json（排名框可留空）"
+          fi
+
+      # 从 HongGuoAPI 仓库在线拉取加密脚本 main.br，按仓库 decrypt.yml 的方式解密解压为 main.js。
+      # 复用高发扫描工作流的同一个 secret：SCRIPT_KEY（9位数字，HongGuoAPI 仓库同一个脚本密钥）。
+      - name: 在线拉取并解压 main.js
+        env:
+          SCRIPT_KEY: ${{ secrets.SCRIPT_KEY }}
+          JS_MANIFEST_URL: https://raw.githubusercontent.com/xycvip/HongGuoAPI/main/index.json
+        run: |
+          if [ -z "${{ secrets.SCRIPT_KEY }}" ]; then
+            echo "::error::未配置 secrets.SCRIPT_KEY（9位数字脚本密钥，与 HongGuoAPI 仓库相同）"
+            exit 1
+          fi
+          node scripts/fetch_js.mjs
+          echo "main.js 大小: $(wc -c < main.js) bytes"
+
+      # 逐台注入身份 → catalogPage() 内部走 discoveryTab → tab/v(tab_type=8)
+      # → 校验 all/playlet/motion_comic/ai_playlet 四类齐全且非空 → 缺类即判异常（首页探针判红）。
+      # 异常复测3次确认。指定排名 N 时只检测前 N 名。
+      - name: 检测首页分类异常
+        env:
+          CHECK_FILE: ${{ github.event.inputs.use_device_pool == 'true' && 'device_pool.json' || 'new_id.json' }}
+          RANK_N: ${{ github.event.inputs.use_device_pool == 'true' && '' || github.event.inputs.rank_n || '' }}
+          HOME_RETRY: '3'
+          HOME_DELAY_MS: '180'
+          HOME_OUT: 'data/home_check.json'
+          SELF_CHECK: '0'
+        run: node scripts/check_home.mjs
+
+      # 仅扫 new_id.json 时：把检测合格的前 N 名增量写入 device_pool.json（按 iid 去重），完成后删除 new_id.json。
+      - name: 合格身份写入设备池并删除 new_id.json
+        if: ${{ github.event.inputs.use_device_pool != 'true' }}
+        run: node scripts/merge_to_device_pool.mjs
+
+      # 两种扫描都执行：把检测中判为异常的身份从 device_pool.json 删除，并对整个设备池按 iid 去重。
+      # 扫 device_pool.json 时：异常身份直接剔除；扫 new_id.json 时：同时清掉设备池里历史残留的异常/重复身份。
+      - name: 清理设备池（删除异常 + 去重）
+        run: node scripts/finalize_device_pool.mjs
+
+      - name: 提交结果
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add device_pool.json new_id.json data/home_check*.json 2>/dev/null || true
+          if git diff --staged --quiet; then
+            echo "无变化，跳过提交"
+          else
+            git commit -m "chore: 首页检测结果与设备池更新 $(date -u +%Y-%m-%d)"
+            git push
+          fi
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: home-check
+          path: data/home_check*.json
