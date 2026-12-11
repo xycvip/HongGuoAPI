@@ -1,8 +1,8 @@
 {
-  "total": 8,
+  "total": 1,
   "badCount": 0,
   "recoveredCount": 0,
-  "okCount": 8,
+  "okCount": 1,
   "genres": [
     "all",
     "playlet",
@@ -10,124 +10,12 @@
     "ai_playlet"
   ],
   "source": "new_id.json",
-  "checkedAt": "2026-12-11T17:43:29.349Z",
+  "checkedAt": "2026-12-11T18:18:59.289Z",
   "results": [
     {
       "rank": 1,
-      "iid": "4008139771123562",
-      "device_id": "4008139771119466",
-      "ok": true,
-      "recovered": false,
-      "code": 0,
-      "got": [
-        "all",
-        "playlet",
-        "motion_comic",
-        "ai_playlet"
-      ],
-      "missing": [],
-      "err": null
-    },
-    {
-      "rank": 2,
-      "iid": "2460027399191451",
-      "device_id": "2460027399187355",
-      "ok": true,
-      "recovered": false,
-      "code": 0,
-      "got": [
-        "all",
-        "playlet",
-        "motion_comic",
-        "ai_playlet"
-      ],
-      "missing": [],
-      "err": null
-    },
-    {
-      "rank": 3,
-      "iid": "1650786840104505",
-      "device_id": "1650786839838265",
-      "ok": true,
-      "recovered": false,
-      "code": 0,
-      "got": [
-        "all",
-        "playlet",
-        "motion_comic",
-        "ai_playlet"
-      ],
-      "missing": [],
-      "err": null
-    },
-    {
-      "rank": 4,
-      "iid": "4060916329503883",
-      "device_id": "4060916329499787",
-      "ok": true,
-      "recovered": false,
-      "code": 0,
-      "got": [
-        "all",
-        "playlet",
-        "motion_comic",
-        "ai_playlet"
-      ],
-      "missing": [],
-      "err": null
-    },
-    {
-      "rank": 5,
-      "iid": "3691480419955131",
-      "device_id": "3691480419951035",
-      "ok": true,
-      "recovered": false,
-      "code": 0,
-      "got": [
-        "all",
-        "playlet",
-        "motion_comic",
-        "ai_playlet"
-      ],
-      "missing": [],
-      "err": null
-    },
-    {
-      "rank": 6,
-      "iid": "1545233721480868",
-      "device_id": "1545233721476772",
-      "ok": true,
-      "recovered": false,
-      "code": 0,
-      "got": [
-        "all",
-        "playlet",
-        "motion_comic",
-        "ai_playlet"
-      ],
-      "missing": [],
-      "err": null
-    },
-    {
-      "rank": 7,
-      "iid": "3374821070618724",
-      "device_id": "3374821070106724",
-      "ok": true,
-      "recovered": false,
-      "code": 0,
-      "got": [
-        "all",
-        "playlet",
-        "motion_comic",
-        "ai_playlet"
-      ],
-      "missing": [],
-      "err": null
-    },
-    {
-      "rank": 8,
-      "iid": "1210982188464264",
-      "device_id": "1210982188460168",
+      "iid": "4096100706059880",
+      "device_id": "4096100705531496",
       "ok": true,
       "recovered": false,
       "code": 0,
