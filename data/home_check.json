@@ -1,0 +1,32 @@
+{
+  "total": 1,
+  "badCount": 0,
+  "recoveredCount": 0,
+  "okCount": 1,
+  "genres": [
+    "all",
+    "playlet",
+    "motion_comic",
+    "ai_playlet"
+  ],
+  "source": "new_id.json",
+  "checkedAt": "2026-12-11T16:51:22.066Z",
+  "results": [
+    {
+      "rank": 1,
+      "iid": "2002630550760490",
+      "device_id": "2002630550756394",
+      "ok": true,
+      "recovered": false,
+      "code": 0,
+      "got": [
+        "all",
+        "playlet",
+        "motion_comic",
+        "ai_playlet"
+      ],
+      "missing": [],
+      "err": null
+    }
+  ]
+}
