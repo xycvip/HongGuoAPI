@@ -72,7 +72,7 @@
 | `rank` | 1（记住上次填的值） | 热播榜第几名（1-based，可填 2 / 3 / 4）。GitHub 输入框原生记住上次手动填的数字并预填；手动填的值还会写入 `rank_seq.json` 持久化。定时运行/留空时读取序号 |
 | `scan_count` | 10 | 注册多少台全新设备身份 |
 
-流程：**读取/记住排行榜序号**（`scripts/rank_seq.mjs`：手动填则写回 `rank_seq.json`，定时/留空则读取）→ 注册 `scan_count` 台全新身份 → 在「热播榜第 rank 名第1集」各拉一遍 → 只保留跨度=30s → **与已有 `new_id.json` 按 iid 去重增量合并** → **重新读取并按首屏量全局重排 rank** → 写回根目录 **`new_id.json`**（`[{iid,device_id,row1,count,rank}, ...]`，可直接用于设备身份池，多余字段 App 忽略）。底层 `SCAN_DELAY_MS=1500`、`REG_BACKOFF_MS=4000`、`KEEP_SPAN=30` 写在 yml 里，不暴露为输入。注册失败会递增退避重试并记录接口返回，规避 Actions 出口 IP 限流。
+流程：**读取/记住排行榜序号**（`scripts/rank_seq.mjs`：手动填则写回 `rank_seq.json`，定时/留空则读取）→ 注册 `scan_count` 台全新身份 → 在「热播榜第 rank 名第1集」各拉一遍 → 只保留跨度=30s → **与已有 `new_id.json` 按 iid 去重增量合并** → **重新读取并按首屏量全局重排 rank** → 写回根目录 **`new_id.json`**（`[{iid,device_id,row1,count,rank}, ...]`，可直接用于设备身份池，多余字段 App 忽略）。底层 `SCAN_DELAY_MS=3000`、`REG_BACKOFF_MS=4000`、`KEEP_SPAN=30` 写在 yml 里，不暴露为输入。注册失败会递增退避重试并记录接口返回，规避 Actions 出口 IP 限流。
 
 > 序号存普通 JSON（`rank_seq.json`，含 `{rank}`），**不写 `.github/workflows/`**——`GITHUB_TOKEN` 无权改 workflow 文件，写会 403。输入框"记住上次值"由 GitHub 表单原生实现，序号文件负责定时运行读取与持久化。
 

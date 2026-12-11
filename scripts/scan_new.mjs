@@ -5,7 +5,7 @@ import {loadCode,makeSandbox,LOOKS,resolveTarget,readFirstPage,maxRepeat,sleep} 
 // 参数：
 //   RANK       —— 热播榜名次，1-based（默认1，可填 2/3/4）
 //   SCAN_COUNT —— 注册设备台数（默认10）
-//   SCAN_DELAY_MS —— 每台间隔（默认1500，规避注册接口限流）
+//   SCAN_DELAY_MS —— 每台间隔（默认3000，规避注册接口限流）
 //   REG_BACKOFF_MS —— 注册失败重试的递增退避基数（默认4000：4s/8s/12s）
 // 流程：解析榜N名第1集 → 注册 N 台新身份各拉一遍 → 只保留跨度恰好30s（32s/64s/无数据都踢掉）
 //       → 按首屏量降序排名 → 输出 new_id.json（根目录）。
@@ -13,7 +13,7 @@ const KEEP_SPAN=Number(process.env.KEEP_SPAN||30);   // 只保留这个跨度档
 const RANK=Math.max(1,Number(process.env.RANK||1));
 process.env.RANK_INDEX=String(RANK-1);          // resolveTarget 用 0-based
 const TOTAL=Number(process.env.SCAN_COUNT||10);
-const DELAY=Number(process.env.SCAN_DELAY_MS||1500);
+const DELAY=Number(process.env.SCAN_DELAY_MS||3000);
 const BACKOFF=Number(process.env.REG_BACKOFF_MS||4000);
 const code=loadCode();
 const look=LOOKS[0];

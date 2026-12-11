@@ -55,7 +55,7 @@ jobs:
           RANK: ${{ steps.rankseq.outputs.rank }}
           SCAN_COUNT: ${{ github.event.inputs.scan_count || '10' }}
           KEEP_SPAN: '30'
-          SCAN_DELAY_MS: '1500'
+          SCAN_DELAY_MS: '3000'
           REG_BACKOFF_MS: '4000'
         run: node scripts/scan_new.mjs
 
