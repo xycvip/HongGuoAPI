@@ -4,9 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       rank:
-        description: '热播榜第几名（填 1/2/3/4 并记住；定时运行读取记住的序号）'
+        description: '热播榜第几名（留空则读取记住的序号；填 1/2/3/4 则使用并记住）'
         required: false
-        default: '1'
       scan_count:
         description: '注册多少台设备（默认 10）'
         required: false
