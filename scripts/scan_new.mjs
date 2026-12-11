@@ -83,8 +83,8 @@ const NEW_ID='new_id.json';
 let existing=[];
 try{existing=JSON.parse(fs.readFileSync(NEW_ID,'utf8'));if(!Array.isArray(existing))existing=[];}catch(e){existing=[];}
 const byIid=new Map();
-for(const x of existing){const k=String(x.iid||'');if(k)byIid.set(k,{iid:x.iid,device_id:x.device_id,row1:x.row1,count:x.count});}
-for(const r of valid){const k=String(r.iid||'');if(k)byIid.set(k,{iid:r.iid,device_id:r.device_id,row1:r.row1,count:r.count});}
+for(const x of existing){const k=String(x.iid||'');if(k)byIid.set(k,{iid:x.iid,device_id:x.device_id,row1:x.row1,count:x.count,rep:x.rep??null});}
+for(const r of valid){const k=String(r.iid||'');if(k)byIid.set(k,{iid:r.iid,device_id:r.device_id,row1:r.row1,count:r.count,rep:r.rep??null});}
 const merged=[...byIid.values()];
 console.log(`增量合并: 原有 ${existing.length} 台 + 本次合格 ${valid.length} 台 → 去重后 ${merged.length} 台`);
 fs.writeFileSync(NEW_ID,JSON.stringify(merged,null,2));
