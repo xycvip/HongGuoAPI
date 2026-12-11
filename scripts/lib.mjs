@@ -35,12 +35,16 @@ export function loadCode(){
 // 建沙箱。注入固定指纹到注册请求，并 hook 弹幕响应逐页记录 span/row。
 export function makeSandbox(look){
   const kv={}; const realFetch=fetch;
-  const meta={spans:[],rows:[]};   // 逐页记录：cursor 跨度(秒) + 返回条数
+  const meta={spans:[],rows:[],reg:null};   // 逐页记录：cursor 跨度(秒) + 返回条数；reg=注册接口真实返回
   const hooked=async(u,o)=>{
     const url=String((u&&u.url)||u||'');
     if(url.includes('device_register')){
       try{const b=JSON.parse(o.body);Object.assign(b.header,{device_brand:look.brand,device_model:look.model,device_manufacturer:look.brand,density_dpi:Number(look.dpi),resolution:look.res,os_version:look.osver,os_api:look.api});o.body=JSON.stringify(b);}catch(e){}
       if(look.ua){try{const h=o.headers||{};for(const k of Object.keys(h))if(k.toLowerCase()==='user-agent')h[k]=look.ua;o.headers=h;}catch(e){}}
+      const resp=await realFetch(u,o);
+      try{const j=await resp.clone().json();meta.reg={status:resp.status,code:j.code??null,message:j.message||j.msg||'',iid:j.install_id_str||j.install_id||'',did:j.device_id_str||j.device_id||''};}
+      catch(e){meta.reg={status:resp.status,parseErr:String(e)};}
+      return resp;
     }
     if(url.includes('commentapi/comment/list')){
       const resp=await realFetch(u,o);

@@ -47,7 +47,8 @@ jobs:
           RANK: ${{ github.event.inputs.rank || '1' }}
           SCAN_COUNT: ${{ github.event.inputs.scan_count || '10' }}
           KEEP_SPAN: '30'
-          SCAN_DELAY_MS: '300'
+          SCAN_DELAY_MS: '1500'
+          REG_BACKOFF_MS: '4000'
         run: node scripts/scan_new.mjs
 
       - name: 提交结果

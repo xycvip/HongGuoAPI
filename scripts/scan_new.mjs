@@ -5,14 +5,16 @@ import {loadCode,makeSandbox,LOOKS,resolveTarget,readFirstPage,maxRepeat,sleep} 
 // 参数：
 //   RANK       —— 热播榜名次，1-based（默认1，可填 2/3/4）
 //   SCAN_COUNT —— 注册设备台数（默认10）
-//   SCAN_DELAY_MS —— 每台间隔（默认300）
+//   SCAN_DELAY_MS —— 每台间隔（默认1500，规避注册接口限流）
+//   REG_BACKOFF_MS —— 注册失败重试的递增退避基数（默认4000：4s/8s/12s）
 // 流程：解析榜N名第1集 → 注册 N 台新身份各拉一遍 → 只保留跨度恰好30s（32s/64s/无数据都踢掉）
 //       → 按首屏量降序排名 → 输出 new_id.json（根目录）。
 const KEEP_SPAN=Number(process.env.KEEP_SPAN||30);   // 只保留这个跨度档（默认30s）
 const RANK=Math.max(1,Number(process.env.RANK||1));
 process.env.RANK_INDEX=String(RANK-1);          // resolveTarget 用 0-based
 const TOTAL=Number(process.env.SCAN_COUNT||10);
-const DELAY=Number(process.env.SCAN_DELAY_MS||300);
+const DELAY=Number(process.env.SCAN_DELAY_MS||1500);
+const BACKOFF=Number(process.env.REG_BACKOFF_MS||4000);
 const code=loadCode();
 const look=LOOKS[0];
 fs.mkdirSync('data',{recursive:true});
@@ -38,16 +40,26 @@ if(!target.sid||!target.vid){
 // ---- 2) 注册 TOTAL 台全新身份，每台在目标剧拉一遍 ----
 console.log(`\n规则: 注册 ${TOTAL} 台新身份 → 同一部剧同一集各拉一遍 → 只保留跨度=${KEEP_SPAN}s（其余踢掉）→ 首屏量降序排名\n`);
 const rows=[];
+let consecFail=0; // 连续注册失败数：用于累积退避（限流越重等越久）
 for(let n=0;n<TOTAL;n++){
-  let sb,items=[],dev={};
+  let sb,items=[],dev={},reg=null;
   for(let a=0;a<4;a++){
+    // 失败后递增退避：第1次重试等 BACKOFF*(consecFail+1)，逐次递增，让限流窗口重置
+    if(a>0)await sleep(BACKOFF*(consecFail+1)*a);
     sb=makeSandbox(look); vm.createContext(sb);
     try{vm.runInContext(code,sb,{filename:'main.js'});}catch(e){continue;}
     try{items=(await sb.HongguoAPI.danmaku(target.sid,target.vid,0,180000)).items||[];}catch(e){}
     dev=sb.__hongguoCachedDevice||{};
+    reg=sb.__dmMeta?.reg||null;
     if(dev.iid&&items.length)break;
   }
-  if(!dev.iid){console.log(`  [${n+1}/${TOTAL}] 注册失败，跳过`);if(DELAY)await sleep(DELAY);continue;}
+  if(!dev.iid){
+    consecFail++;
+    console.log(`  [${n+1}/${TOTAL}] 注册失败，跳过；注册返回=${JSON.stringify(reg)}；连续失败${consecFail}台`);
+    await sleep(BACKOFF*(consecFail+1)); // 跳过后也拉长等待，避免继续撞限流
+    continue;
+  }
+  consecFail=0;
   const fp=readFirstPage(sb.__dmMeta);
   rows.push({iid:dev.iid,device_id:dev.device_id,span:fp.span,row1:fp.row1,
     count:items.length,rep:maxRepeat(items),
