@@ -77,10 +77,25 @@ const dropDist=dropped.reduce((m,r)=>{const k=r.span??'无';m[k]=(m[k]||0)+1;ret
 console.log(`\n测完 ${rows.length} 台 → 只保留跨度=${KEEP_SPAN}s，踢掉 ${dropped.length} 台，保留 ${valid.length} 台按首屏量降序排名`);
 if(dropped.length)console.log(`踢掉跨度分布: ${JSON.stringify(dropDist)}`);
 
-// ---- 4) 输出 new_id.json（根目录）—— 用户要的最终产物 ----
-// 按首屏降序：[{iid,device_id,row1,count,rank}, ...]
-const newIds=valid.map(r=>({iid:r.iid,device_id:r.device_id,row1:r.row1,count:r.count,rank:r.rank}));
-fs.writeFileSync('new_id.json',JSON.stringify(newIds,null,2));
+// ---- 4) 增量写入 new_id.json（根目录）—— 用户要的最终产物 ----
+// 4a) 读已有 new_id.json，与本次合格身份按 iid 去重合并（本次结果覆盖同 iid 旧记录）
+const NEW_ID='new_id.json';
+let existing=[];
+try{existing=JSON.parse(fs.readFileSync(NEW_ID,'utf8'));if(!Array.isArray(existing))existing=[];}catch(e){existing=[];}
+const byIid=new Map();
+for(const x of existing){const k=String(x.iid||'');if(k)byIid.set(k,{iid:x.iid,device_id:x.device_id,row1:x.row1,count:x.count});}
+for(const r of valid){const k=String(r.iid||'');if(k)byIid.set(k,{iid:r.iid,device_id:r.device_id,row1:r.row1,count:r.count});}
+const merged=[...byIid.values()];
+console.log(`增量合并: 原有 ${existing.length} 台 + 本次合格 ${valid.length} 台 → 去重后 ${merged.length} 台`);
+fs.writeFileSync(NEW_ID,JSON.stringify(merged,null,2));
+
+// 4b) 重新读取 new_id.json，按首屏量全局重排 rank（1..N），写回
+const reloaded=JSON.parse(fs.readFileSync(NEW_ID,'utf8'));
+reloaded.sort((a,b)=>(b.row1??0)-(a.row1??0));
+reloaded.forEach((r,i)=>r.rank=i+1);
+const newIds=reloaded;
+fs.writeFileSync(NEW_ID,JSON.stringify(newIds,null,2));
+console.log(`已按首屏量重新排名 → new_id.json 共 ${newIds.length} 台（rank 1..${newIds.length}）`);
 
 // 明细数据（含跨度/rep/目标剧），便于溯源
 fs.writeFileSync('data/scan_new.json',JSON.stringify({
@@ -98,9 +113,9 @@ md+=`- 目标剧：${target.title} ${target.epTitle}（sid=${target.sid} vid=${t
 md+=`- 注册 ${TOTAL} 台新身份，成功 ${rows.length} 台；只保留跨度=${KEEP_SPAN}s，踢掉 ${dropped.length} 台，保留 ${valid.length} 台\n`;
 md+=`- 规则：只保留跨度=${KEEP_SPAN}s（32s/64s/无数据都踢掉）→ 按首屏量 row1 从大到小排名（同一部剧同一集）\n`;
 md+=`- 生成于 ${new Date().toISOString()}\n\n`;
-md+=`## 排名（new_id.json 同源，按首屏降序）\n\n`;
-md+=`| 排名 | iid | device_id | 首屏 | 实收 | rep |\n|---|---|---|---|---|---|\n`;
-valid.forEach(r=>{md+=`| ${r.rank} | ${r.iid} | ${r.device_id} | ${r.row1??'-'} | ${r.count} | ${r.rep} |\n`;});
+md+=`## 全局排名（new_id.json 同源，增量合并后按首屏降序，共 ${newIds.length} 台）\n\n`;
+md+=`| 排名 | iid | device_id | 首屏 | 实收 |\n|---|---|---|---|---|\n`;
+newIds.forEach(r=>{md+=`| ${r.rank} | ${r.iid} | ${r.device_id} | ${r.row1??'-'} | ${r.count??'-'} |\n`;});
 if(dropped.length){
   md+=`\n## 踢掉（跨度≠${KEEP_SPAN}s）\n\n| iid | 跨度 | 首屏 | 实收 |\n|---|---|---|---|\n`;
   dropped.forEach(r=>{md+=`| ${r.iid} | ${r.span??'无'}s | ${r.row1??'-'} | ${r.count} |\n`;});

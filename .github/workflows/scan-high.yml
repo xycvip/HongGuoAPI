@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       rank:
-        description: '热播榜第几名（默认 1，可填 2 / 3 / 4）'
+        description: '热播榜第几名（填 1/2/3/4 并记住；定时运行读取记住的序号）'
         required: false
         default: '1'
       scan_count:
@@ -41,10 +41,19 @@ jobs:
           node scripts/fetch_js.mjs
           echo "main.js 大小: $(wc -c < main.js) bytes"
 
+      # 排行榜序号：手动填了就写回 rank_seq.json（记住）；定时/留空则读取序号。
+      # 只写普通 JSON，不碰 .github/workflows/（GITHUB_TOKEN 无权改 workflow 文件）。
+      # 注：Run workflow 输入框本身会由 GitHub 原生记住上次手动填的值并预填，无需改 yml。
+      - name: 读取/记住排行榜序号
+        id: rankseq
+        env:
+          CALL_RANK: ${{ github.event.inputs.rank || '' }}
+        run: node scripts/rank_seq.mjs
+
       # 注册 N 台新身份 → 榜 rank 名第1集各拉一遍 → 只保留跨度=30s → 按首屏量降序 → 生成 new_id.json
       - name: 扫高发弹幕并排序
         env:
-          RANK: ${{ github.event.inputs.rank || '1' }}
+          RANK: ${{ steps.rankseq.outputs.rank }}
           SCAN_COUNT: ${{ github.event.inputs.scan_count || '10' }}
           KEEP_SPAN: '30'
           SCAN_DELAY_MS: '1500'
@@ -55,11 +64,11 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add new_id.json data/
+          git add new_id.json rank_seq.json data/
           if git diff --staged --quiet; then
             echo "无变化，跳过提交"
           else
-            git commit -m "chore: 更新高发身份 new_id.json $(date -u +%Y-%m-%d)"
+            git commit -m "chore: 更新高发身份 new_id.json 与排行榜序号 $(date -u +%Y-%m-%d)"
             git push
           fi
 
