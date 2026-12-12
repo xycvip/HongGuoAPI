@@ -4,7 +4,7 @@ import {loadCode,makeSandbox,LOOKS,resolveTarget,readFirstPage,maxRepeat,sleep} 
 // 「扫高发弹幕」工作流主脚本
 // 参数：
 //   RANK          —— 热播榜名次，1-based（默认1，可填 2/3/4）
-//   USE_REGISTER  —— 'true'=走正常注册；否则(默认)=随机生成 iid/device_id（10~24位）
+//   USE_REGISTER  —— 'true'=走正常注册；否则(默认)=随机生成 iid/device_id（16~20位）
 //   SCAN_COUNT    —— 台数：随机模式=生成台数，注册模式=注册台数（默认10）
 //   SCAN_DELAY_MS —— 注册模式每台间隔（默认3000，规避注册接口限流）；随机模式恒为0，不等待
 //   REG_BACKOFF_MS —— 注册失败重试的递增退避基数（默认4000：4s/8s/12s）
@@ -19,9 +19,9 @@ const TOTAL=Number(process.env.SCAN_COUNT||10);
 const DELAY=USE_REGISTER?Number(process.env.SCAN_DELAY_MS||3000):0;
 const BACKOFF=Number(process.env.REG_BACKOFF_MS||4000);
 
-// 随机数字串：10~24 位，首位非 0
+// 随机数字串：16~20 位，首位非 0
 function randDigits(){
-  const len=10+Math.floor(Math.random()*15); // 10..24
+  const len=16+Math.floor(Math.random()*5); // 16..20
   let s=String(1+Math.floor(Math.random()*9));
   for(let i=1;i<len;i++)s+=Math.floor(Math.random()*10);
   return s;
@@ -51,7 +51,7 @@ if(!target.sid||!target.vid){
 }
 
 // ---- 2) 按模式拿 TOTAL 台身份，每台在目标剧拉一遍 ----
-const modeLabel=USE_REGISTER?'正常注册':'随机生成(10~24位)';
+const modeLabel=USE_REGISTER?'正常注册':'随机生成(16~20位)';
 console.log(`\n规则: ${modeLabel} ${TOTAL} 台身份 → 同一部剧同一集各拉一遍 → 只保留跨度=${KEEP_SPAN}s（其余踢掉）→ rep 降序排名（同 rep 再按首屏）\n`);
 const rows=[];
 let consecFail=0; // 连续注册失败数：用于累积退避（限流越重等越久）
