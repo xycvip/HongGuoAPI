@@ -60,20 +60,21 @@
 
 ## 触发方式
 
-- **扫高发**：Actions 页 → 「扫高发弹幕身份」→ Run workflow → 填两个参数（热播榜名次、注册台数）；每天北京时间 08:00 按默认参数自动跑。产物为根目录 `new_id.json`。
+- **扫高发**：Actions 页 → 「扫高发弹幕身份」→ Run workflow → 填名次、台数，并选择是否勾选注册（默认不勾选=随机生成身份）；每天北京时间 08:00 按默认参数自动跑。产物为根目录 `new_id.json`。
 - **首页检测**：Actions 页 → 「首页检测异常排查」→ Run workflow（可勾自检）；每天北京时间 08:30 自动跑。
 - 改自动时间改各自 yml 的 `cron`。
 
 ## 参数
 
-**扫高发工作流**（`scan-high.yml`）运行时只有两个输入弹框：
+**扫高发工作流**（`scan-high.yml`）运行时三个输入（含一个勾选框）：
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `rank` | 1（记住上次填的值） | 热播榜第几名（1-based，可填 2 / 3 / 4）。GitHub 输入框原生记住上次手动填的数字并预填；手动填的值还会写入 `rank_seq.json` 持久化。定时运行/留空时读取序号 |
-| `scan_count` | 10 | 注册多少台全新设备身份 |
+| `rank` | 记住上次填的值（首次留空读序号=1） | 热播榜第几名（1-based，可填 2 / 3 / 4）。GitHub 输入框原生记住上次手动填的数字并预填；手动填的值还会写入 `rank_seq.json` 持久化。定时运行/留空时读取序号 |
+| `use_register`（勾选框） | **不勾选** | **不勾选=随机生成 iid/device_id（各 10~24 位随机，不走注册接口，规避限流）**；**勾选=走正常注册**。定时运行视为不勾选 |
+| `scan_count` | 10 | 台数，与勾选框联动：不勾选时=随机生成台数，勾选时=注册台数 |
 
-流程：**读取/记住排行榜序号**（`scripts/rank_seq.mjs`：手动填则写回 `rank_seq.json`，定时/留空则读取）→ 注册 `scan_count` 台全新身份 → 在「热播榜第 rank 名第1集」各拉一遍 → 只保留跨度=30s → **与已有 `new_id.json` 按 iid 去重增量合并** → **重新读取并按 rep 降序全局重排 rank（rep 相同按首屏 row1）** → 写回根目录 **`new_id.json`**（`[{iid,device_id,row1,count,rep,rank}, ...]`，可直接用于设备身份池，多余字段 App 忽略）。底层 `SCAN_DELAY_MS=3000`、`REG_BACKOFF_MS=4000`、`KEEP_SPAN=30` 写在 yml 里，不暴露为输入。注册失败会递增退避重试并记录接口返回，规避 Actions 出口 IP 限流。
+流程：**读取/记住排行榜序号**（`scripts/rank_seq.mjs`：手动填则写回 `rank_seq.json`，定时/留空则读取）→ 按勾选框拿 `scan_count` 台身份（不勾选随机生成 / 勾选正常注册）→ 在「热播榜第 rank 名第1集」各拉一遍 → 只保留跨度=30s → **与已有 `new_id.json` 按 iid 去重增量合并** → **重新读取并按 rep 降序全局重排 rank（rep 相同按首屏 row1）** → 写回根目录 **`new_id.json`**（`[{iid,device_id,row1,count,rep,rank}, ...]`，可直接用于设备身份池，多余字段 App 忽略）。底层 `SCAN_DELAY_MS=3000`、`REG_BACKOFF_MS=4000`、`KEEP_SPAN=30` 写在 yml 里，不暴露为输入。注册模式下失败会递增退避重试并记录接口返回，规避 Actions 出口 IP 限流。
 
 > 序号存普通 JSON（`rank_seq.json`，含 `{rank}`），**不写 `.github/workflows/`**——`GITHUB_TOKEN` 无权改 workflow 文件，写会 403。输入框"记住上次值"由 GitHub 表单原生实现，序号文件负责定时运行读取与持久化。
 
@@ -106,11 +107,11 @@
 ## 文件结构
 
 ```
-.github/workflows/scan-high.yml   # 扫高发：定时+手动触发，两个输入(rank/scan_count)
+.github/workflows/scan-high.yml   # 扫高发：定时+手动触发，输入(rank/use_register勾选框/scan_count)
 .github/workflows/check-home.yml  # 首页检测：定时+手动触发，两个输入(use_device_pool/rank_n)
 scripts/lib.mjs                   # 公共库：目标解析、指纹注入、首屏读取、rep、首页四类校验
 scripts/fetch_js.mjs              # 从 HongGuoAPI 仓库在线拉取 main.br → 解压为 main.js（对齐 decrypt.yml）
-scripts/scan_new.mjs              # 扫高发主脚本：注册N台→只留30s→按rep降序(相同按首屏)→生成 new_id.json
+scripts/scan_new.mjs              # 扫高发主脚本：随机生成/注册N台→只留30s→按rep降序(相同按首屏)→生成 new_id.json
 new_id.json                       # 扫高发产物（根目录）：[{iid,device_id,row1,count,rep,rank}, ...] 按rep降序
 data/scan_new.json/.md            # 扫高发明细数据 + 可读报告（含 data/rank_by_rep.json）
 scripts/scan.mjs / merge.mjs      # 旧版：扫已有清单排名（保留备查，工作流已改用 scan_new.mjs）

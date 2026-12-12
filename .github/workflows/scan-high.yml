@@ -6,8 +6,13 @@ on:
       rank:
         description: '热播榜第几名（留空则读取记住的序号；填 1/2/3/4 则使用并记住）'
         required: false
+      use_register:
+        description: '勾选=走正常注册；不勾选(默认)=随机生成 iid/device_id（10~24位随机）'
+        type: boolean
+        required: false
+        default: false
       scan_count:
-        description: '注册多少台设备（默认 10）'
+        description: '台数：不勾选=随机生成台数，勾选=注册台数（默认 10）'
         required: false
         default: '10'
   # 定时：每天 UTC 00:00（北京时间 08:00），按默认参数跑
@@ -49,10 +54,13 @@ jobs:
           CALL_RANK: ${{ github.event.inputs.rank || '' }}
         run: node scripts/rank_seq.mjs
 
-      # 注册 N 台新身份 → 榜 rank 名第1集各拉一遍 → 只保留跨度=30s → 按 rep 降序(相同按首屏) → 生成 new_id.json
+      # 勾选项 use_register：不勾选(默认)=随机生成 iid/device_id，勾选=走正常注册。
+      # 数量框 scan_count 联动：随机模式=生成台数，注册模式=注册台数。
+      # 拿到 N 台身份 → 榜 rank 名第1集各拉一遍 → 只保留跨度=30s → 按 rep 降序(相同按首屏) → 生成 new_id.json
       - name: 扫高发弹幕并排序
         env:
           RANK: ${{ steps.rankseq.outputs.rank }}
+          USE_REGISTER: ${{ github.event.inputs.use_register == 'true' }}
           SCAN_COUNT: ${{ github.event.inputs.scan_count || '10' }}
           KEEP_SPAN: '30'
           SCAN_DELAY_MS: '3000'
