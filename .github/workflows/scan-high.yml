@@ -7,7 +7,7 @@ on:
         description: '热播榜第几名（留空则读取记住的序号；填 1/2/3/4 则使用并记住）'
         required: false
       use_register:
-        description: '勾选=走正常注册；不勾选(默认)=随机生成 iid/device_id（16~20位随机）'
+        description: '勾选=走正常注册；不勾选(默认)=随机生成 iid/device_id（15~20位随机）'
         type: boolean
         required: false
         default: false
