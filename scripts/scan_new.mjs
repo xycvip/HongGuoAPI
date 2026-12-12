@@ -6,7 +6,7 @@ import {loadCode,makeSandbox,LOOKS,resolveTarget,readFirstPage,maxRepeat,sleep} 
 //   RANK          —— 热播榜名次，1-based（默认1，可填 2/3/4）
 //   USE_REGISTER  —— 'true'=走正常注册；否则(默认)=随机生成 iid/device_id（10~24位）
 //   SCAN_COUNT    —— 台数：随机模式=生成台数，注册模式=注册台数（默认10）
-//   SCAN_DELAY_MS —— 每台间隔（默认3000，规避注册接口限流）
+//   SCAN_DELAY_MS —— 注册模式每台间隔（默认3000，规避注册接口限流）；随机模式恒为0，不等待
 //   REG_BACKOFF_MS —— 注册失败重试的递增退避基数（默认4000：4s/8s/12s）
 // 流程：解析榜N名第1集 → 按模式拿到 N 台身份（随机/注册）各拉一遍 → 只保留跨度恰好30s（32s/64s/无数据都踢掉）
 //       → 按 rep 降序排名（同 rep 再按首屏量降序）→ 输出 new_id.json（根目录）。
@@ -15,7 +15,8 @@ const RANK=Math.max(1,Number(process.env.RANK||1));
 process.env.RANK_INDEX=String(RANK-1);          // resolveTarget 用 0-based
 const USE_REGISTER=String(process.env.USE_REGISTER||'')==='true'; // 勾选=注册，否则=随机生成
 const TOTAL=Number(process.env.SCAN_COUNT||10);
-const DELAY=Number(process.env.SCAN_DELAY_MS||3000);
+// 间隔只用于注册模式（防注册接口限流）；随机模式不调注册接口，完全去掉等待。
+const DELAY=USE_REGISTER?Number(process.env.SCAN_DELAY_MS||3000):0;
 const BACKOFF=Number(process.env.REG_BACKOFF_MS||4000);
 
 // 随机数字串：10~24 位，首位非 0
