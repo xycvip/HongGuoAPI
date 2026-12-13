@@ -50,14 +50,14 @@ jobs:
         run: node scripts/rank_seq.mjs
 
       # 一律走正常注册（USE_REGISTER=true）：随机生成的身份过不了 search 接口，只有服务端注册发放的 iid/device_id 配对才有效。
-      # 拿到 N 台注册身份 → 榜 rank 名第1集各拉一遍 → 只保留跨度=30s → 按 rep 降序(相同按首屏) → 生成 new_id.json
+      # 两阶段：阶段1批量注册 N 台身份（间隔500ms防限流，实测20台全过）→ 阶段2注入身份批量拉弹幕（不再注册）→ 只保留跨度=30s → 按 rep 降序(相同按首屏) → 生成 new_id.json
       - name: 扫高发弹幕并排序
         env:
           RANK: ${{ steps.rankseq.outputs.rank }}
           USE_REGISTER: 'true'
           SCAN_COUNT: ${{ github.event.inputs.scan_count || '10' }}
           KEEP_SPAN: '30'
-          SCAN_DELAY_MS: '3000'
+          SCAN_DELAY_MS: '500'
           REG_BACKOFF_MS: '4000'
         run: node scripts/scan_new.mjs
 

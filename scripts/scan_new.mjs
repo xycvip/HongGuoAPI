@@ -6,18 +6,20 @@ import {loadCode,makeSandbox,LOOKS,resolveTarget,readFirstPage,maxRepeat,sleep} 
 //   RANK          —— 热播榜名次，1-based（默认1，可填 2/3/4）
 //   USE_REGISTER  —— 'true'=走正常注册；否则(默认)=随机生成 iid/device_id（15~20位）
 //   SCAN_COUNT    —— 台数：随机模式=生成台数，注册模式=注册台数（默认10）
-//   SCAN_DELAY_MS —— 注册模式每台间隔（默认3000，规避注册接口限流）；随机模式恒为0，不等待
+//   SCAN_DELAY_MS —— 注册模式每台间隔（默认500，规避注册接口限流）；随机模式恒为0，不等待
 //   REG_BACKOFF_MS —— 注册失败重试的递增退避基数（默认4000：4s/8s/12s）
-// 流程：解析榜N名第1集 → 按模式拿到 N 台身份（随机/注册）各拉一遍 → 只保留跨度恰好30s（32s/64s/无数据都踢掉）
-//       → 按 rep 降序排名（同 rep 再按首屏量降序）→ 输出 new_id.json（根目录）。
+// 流程（两阶段）：解析榜N名第1集 →
+//   阶段1 批量注册 N 台身份（每台间隔 SCAN_DELAY_MS 防限流）→
+//   阶段2 把身份注入新沙箱并发拉弹幕（Promise.all 全部同时跑；复用身份、不再注册、无需间隔）→
+//   只保留跨度恰好30s（32s/64s/无数据都踢掉）→ 按 rep 降序排名（同 rep 再按首屏量降序）→ 输出 new_id.json（根目录）。
 const KEEP_SPAN=Number(process.env.KEEP_SPAN||30);   // 只保留这个跨度档（默认30s）
 const RANK=Math.max(1,Number(process.env.RANK||1));
 process.env.RANK_INDEX=String(RANK-1);          // resolveTarget 用 0-based
 const USE_REGISTER=String(process.env.USE_REGISTER||'')==='true'; // 勾选=注册，否则=随机生成
 const TOTAL=Number(process.env.SCAN_COUNT||10);
-// 间隔只用于注册模式（防注册接口限流）；随机模式不调注册接口，完全去掉等待。
-const DELAY=USE_REGISTER?Number(process.env.SCAN_DELAY_MS||300):0;
-const BACKOFF=Number(process.env.REG_BACKOFF_MS||1000);
+// 间隔只用于阶段1注册（防注册接口限流）；随机模式与阶段2拉弹幕都不调注册接口，不等待。
+const DELAY=USE_REGISTER?Number(process.env.SCAN_DELAY_MS||500):0;
+const BACKOFF=Number(process.env.REG_BACKOFF_MS||4000);
 
 // 随机数字串：15~20 位，首位非 0
 function randDigits(){
@@ -50,57 +52,77 @@ if(!target.sid||!target.vid){
   process.exit(1);
 }
 
-// ---- 2) 按模式拿 TOTAL 台身份，每台在目标剧拉一遍 ----
+// ---- 2) 两阶段：先批量拿 TOTAL 台身份，再批量拉弹幕 ----
 const modeLabel=USE_REGISTER?'正常注册':'随机生成(15~20位)';
-console.log(`\n规则: ${modeLabel} ${TOTAL} 台身份 → 同一部剧同一集各拉一遍 → 只保留跨度=${KEEP_SPAN}s（其余踢掉）→ rep 降序排名（同 rep 再按首屏）\n`);
-const rows=[];
+console.log(`\n规则（两阶段）: ${modeLabel} ${TOTAL} 台身份 → 阶段1批量拿身份 → 阶段2批量拉弹幕 → 只保留跨度=${KEEP_SPAN}s（其余踢掉）→ rep 降序排名（同 rep 再按首屏）\n`);
+
+// 阶段1：批量拿身份。注册模式现场注册（间隔防限流）；随机模式直接生成。
+const devices=[];
 let consecFail=0; // 连续注册失败数：用于累积退避（限流越重等越久）
-for(let n=0;n<TOTAL;n++){
-  let sb,items=[],dev={},reg=null;
-  if(USE_REGISTER){
-    // 注册模式：现场注册新身份，失败递增退避重试
+if(USE_REGISTER){
+  console.log(`--- 阶段1/2：批量注册 ${TOTAL} 台（间隔 ${DELAY}ms 防限流）---`);
+  for(let n=0;n<TOTAL;n++){
+    let dev=null,reg=null;
     for(let a=0;a<4;a++){
       if(a>0)await sleep(BACKOFF*(consecFail+1)*a);
-      sb=makeSandbox(look); vm.createContext(sb);
-      try{vm.runInContext(code,sb,{filename:'main.js'});}catch(e){continue;}
-      try{items=(await sb.HongguoAPI.danmaku(target.sid,target.vid,0,180000)).items||[];}catch(e){}
-      dev=sb.__hongguoCachedDevice||{};
-      reg=sb.__dmMeta?.reg||null;
-      if(dev.iid&&items.length)break;
+      const s=makeSandbox(look); vm.createContext(s);
+      try{vm.runInContext(code,s,{filename:'main.js'});}catch(e){continue;}
+      // 用 catalogPage 触发注册（比 danmaku 轻，只拿身份不拉弹幕）
+      try{await s.HongguoAPI.catalogPage(1,'all');}catch(e){}
+      dev=s.__hongguoCachedDevice||null;
+      reg=s.__dmMeta?.reg||null;
+      if(dev?.iid&&reg?.status===200)break;
     }
-    if(!dev.iid){
+    if(!dev?.iid){
       consecFail++;
-      console.log(`  [${n+1}/${TOTAL}] 注册失败，跳过；注册返回=${JSON.stringify(reg)}；连续失败${consecFail}台`);
-      await sleep(BACKOFF*(consecFail+1)); // 跳过后也拉长等待，避免继续撞限流
+      console.log(`  [注册 ${n+1}/${TOTAL}] 失败跳过；返回=${JSON.stringify(reg)}；连续失败${consecFail}`);
+      await sleep(BACKOFF*(consecFail+1));
       continue;
     }
-  }else{
-    // 随机模式：随机生成 iid/device_id 注入沙箱，不走注册接口（规避注册限流）
     consecFail=0;
-    dev={iid:randDigits(),device_id:randDigits()};
-    sb=makeSandbox(look); vm.createContext(sb);
-    sb.__hongguoCachedDevice={...dev,
-      version_name:'7.3.9.32',version_code:'73932',os_version:'16',os_api:'36',
-      device_type:look.model,device_brand:look.brand,dpi:look.dpi,resolution:look.res,
-      channel:'update_64',app_name:'novelread',aid:'8662'};
-    try{vm.runInContext(code,sb,{filename:'main.js'});}catch(e){}
-    try{items=(await sb.HongguoAPI.danmaku(target.sid,target.vid,0,180000)).items||[];}catch(e){}
-    reg=sb.__dmMeta?.reg||null;
-    if(!items.length){
-      console.log(`  [${n+1}/${TOTAL}] ${dev.iid} 无弹幕数据，跳过`);
-      if(DELAY)await sleep(DELAY);
-      continue;
-    }
+    devices.push({iid:dev.iid,device_id:dev.device_id});
+    console.log(`  [注册 ${String(n+1).padStart(3)}/${TOTAL}] ${dev.iid} OK`);
+    if(DELAY)await sleep(DELAY);
   }
-  consecFail=0;
+}else{
+  console.log(`--- 阶段1/2：随机生成 ${TOTAL} 台身份（不调注册接口）---`);
+  for(let n=0;n<TOTAL;n++)devices.push({iid:randDigits(),device_id:randDigits()});
+  console.log(`  已生成 ${devices.length} 台随机身份`);
+}
+console.log(`\n阶段1完成：拿到 ${devices.length} 台身份。\n--- 阶段2/2：并发拉弹幕（Promise.all 全部同时跑；复用身份，不再注册）---`);
+
+// 阶段2：把身份注入新沙箱，直接拉弹幕。身份已缓存 → Ot() 跳过注册，无需间隔。
+// 纯读接口，实测 16 路并发无二次注册、无限流；每个沙箱独立 context，互不干扰。
+async function pullAndScore(dev,n){
+  const sb=makeSandbox(look); vm.createContext(sb);
+  sb.__hongguoCachedDevice={...dev,
+    version_name:'7.3.9.32',version_code:'73932',os_version:'16',os_api:'36',
+    device_type:look.model,device_brand:look.brand,dpi:look.dpi,resolution:look.res,
+    channel:'update_64',app_name:'novelread',aid:'8662'};
+  try{vm.runInContext(code,sb,{filename:'main.js'});}catch(e){}
+  let items=[];try{items=(await sb.HongguoAPI.danmaku(target.sid,target.vid,0,180000)).items||[];}catch(e){}
+  if(!items.length)return {n,row:null};
   const fp=readFirstPage(sb.__dmMeta);
   const rep=maxRepeat(items);
-  rows.push({iid:dev.iid,device_id:dev.device_id,span:fp.span,row1:fp.row1,
+  return {n,row:{iid:dev.iid,device_id:dev.device_id,span:fp.span,row1:fp.row1,
     count:items.length,rep,
-    targetSid:target.sid,targetTitle:target.title,scannedAt:new Date().toISOString()});
-  console.log(`  [${String(n+1).padStart(3)}/${TOTAL}] ${dev.iid} 跨度${String(fp.span).padStart(4)}s 首屏${String(fp.row1).padStart(4)} 实收${String(items.length).padStart(4)} rep${String(rep).padStart(4)}`);
-  if(DELAY)await sleep(DELAY);
+    targetSid:target.sid,targetTitle:target.title,scannedAt:new Date().toISOString()},
+    fp,rep,count:items.length};
 }
+const tPull=Date.now();
+const results=await Promise.all(devices.map((dev,n)=>pullAndScore(dev,n)));
+const rows=[];
+for(const res of results){
+  if(!res.row){
+    console.log(`  [弹幕 ${String(res.n+1).padStart(3)}/${devices.length}] ${devices[res.n].iid} 无弹幕数据，跳过`);
+    continue;
+  }
+  rows.push(res.row);
+  const r=res.row;
+  console.log(`  [弹幕 ${String(res.n+1).padStart(3)}/${devices.length}] ${r.iid} 跨度${String(r.span).padStart(4)}s 首屏${String(r.row1).padStart(4)} 实收${String(r.count).padStart(4)} rep${String(r.rep).padStart(4)}`);
+}
+console.log(`  并发拉弹幕耗时 ${Date.now()-tPull}ms（${devices.length} 台同时）`);
+
 
 // ---- 3) 只保留跨度=KEEP_SPANs，其余按 rep 降序（同 rep 再按首屏）排名 ----
 const dropped=rows.filter(r=>r.span!==KEEP_SPAN);
