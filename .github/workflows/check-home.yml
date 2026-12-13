@@ -64,26 +64,20 @@ jobs:
           node scripts/fetch_js.mjs
           echo "main.js 大小: $(wc -c < main.js) bytes"
 
-      # 逐台注入身份 → 检测 HongguoAPI 全部接口（首页/信息流/新剧/搜索/建议/剧场/榜单/
-      # 演员榜/详情/季/相关/推荐/弹幕 共15项）。每个接口失败重试1次（最多2次，任一成功即正常）。
-      # 核心判据仍是首页四类（catalogPage→discoveryTab→tab/v tab_type=8 的
-      # all/playlet/motion_comic/ai_playlet 四类齐全非空）；详情动态取热播榜第一的剧判空（不固定剧）。
-      # 非核心接口若在"首页正常的基准身份"上也频繁失败→判定为抖动接口，
-      # 仅报告不剔除，避免 search 等偶发空正文误删正常身份。指定排名 N 时只检测前 N 名。
-      - name: 检测全部接口异常
+      # 逐台注入身份 → 只检测首页分类（catalogPage→discoveryTab→tab/v tab_type=8）。
+      # 判定：all/playlet/motion_comic/ai_playlet 四类齐全且非空，缺任一类即异常；异常复测3次确认，任一轮恢复即判正常。
+      # 实测：坏身份只有首页异常，其余接口（信息流/详情/弹幕/榜单等）都正常，故只需首页判据。
+      # 搜索接口单独处理（只有服务端注册发放的身份才能过），不纳入本工作流。
+      # 只有显式 false（手动不勾选）才扫 new_id.json；默认勾选/定时空值都扫 device_pool.json。指定排名 N 时只检测前 N 名。
+      - name: 检测首页分类异常
         env:
-          # 只有显式 false（手动不勾选）才扫 new_id.json；默认勾选/定时空值都扫 device_pool.json
           CHECK_FILE: ${{ github.event.inputs.use_device_pool == 'false' && 'new_id.json' || 'device_pool.json' }}
           RANK_N: ${{ github.event.inputs.use_device_pool == 'false' && github.event.inputs.rank_n || '' }}
-          PROBE_ATTEMPTS: '2'          # 每接口最多2次（失败重试1次）
-          PROBE_DELAY_MS: '180'        # 同接口重试间隔
-          INTERFACE_DELAY_MS: '80'     # 接口之间间隔
-          PROBE_TIMEOUT_MS: '15000'    # 单接口超时
-          UNRELIABLE_RATIO: '0.5'      # 非核心接口在基准身份失败率>50%→仅报告
-          FAIL_POLICY: 'calibrated'    # calibrated=基准校准 / home=仅首页 / strict=所有接口
+          HOME_RETRY: '3'              # 初判异常复测次数
+          HOME_DELAY_MS: '180'         # 每台间隔，避限流
           HOME_OUT: 'data/home_check.json'
           SELF_CHECK: '0'
-        run: node scripts/check_all.mjs
+        run: node scripts/check_home.mjs
 
       # 仅扫 new_id.json 时：把检测合格的前 N 名增量写入 device_pool.json（按 iid 去重），完成后删除 new_id.json。
       # 注意：检测结果仍写入 data/home_check.json，下游 merge/finalize 读取 results[].ok，字段兼容。
