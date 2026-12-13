@@ -4,15 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       use_device_pool:
-        description: '勾选=检测 device_pool.json；不勾选=检测 new_id.json'
+        description: '默认勾选=检测 device_pool.json（设备池全量）；不勾选=检测 new_id.json（须填排名N）'
         type: boolean
         required: false
-        default: false
+        default: true
       rank_n:
-        description: '只检测排名≤N（扫 new_id.json 时必填；扫 device_pool.json 可留空=全部）'
+        description: '只检测排名≤N；仅扫 new_id.json 时必填，扫 device_pool.json 留空=全部'
         required: false
         default: ''
-  # 定时：每天 UTC 00:30（北京时间 08:30），错开高发扫描。定时按默认参数跑（不勾=扫 new_id.json）。
+  # 定时：每天 UTC 00:30（北京时间 08:30），错开高发扫描。定时不传 inputs，按 device_pool.json 全量检测。
   schedule:
     - cron: '30 0 * * *'
 
@@ -29,12 +29,14 @@ jobs:
           node-version: '22'
 
       # 参数校验：扫 new_id.json（不勾选 device_pool）时，排名 N 必填，否则终止。
+      # 默认勾选 device_pool.json（或定时触发 inputs.use_device_pool 为空）时，N 可留空=全部。
       - name: 校验参数
         env:
-          USE_DEVICE: ${{ github.event.inputs.use_device_pool || 'false' }}
+          USE_DEVICE: ${{ github.event.inputs.use_device_pool }}
           RANK_N: ${{ github.event.inputs.rank_n || '' }}
         run: |
-          if [ "$USE_DEVICE" != "true" ]; then
+          # 定时触发时 github.event.inputs.use_device_pool 为空，视为默认勾选=扫 device_pool
+          if [ "$USE_DEVICE" = "false" ]; then
             if [ -z "$RANK_N" ]; then
               echo "::error::扫描 new_id.json 时必须填写排名 N（rank_n）；不填不让运行。"
               exit 1
@@ -45,7 +47,7 @@ jobs:
             if [ "$RANK_N" -lt 1 ]; then echo "::error::排名 N 必须 ≥1"; exit 1; fi
             echo "参数OK: 扫 new_id.json，只检测排名 ≤ $RANK_N"
           else
-            echo "参数OK: 扫 device_pool.json（排名框可留空）"
+            echo "参数OK: 扫 device_pool.json（默认/定时/勾选，排名框可留空）"
           fi
 
       # 从 HongGuoAPI 仓库在线拉取加密脚本 main.br，按仓库 decrypt.yml 的方式解密解压为 main.js。
@@ -62,22 +64,31 @@ jobs:
           node scripts/fetch_js.mjs
           echo "main.js 大小: $(wc -c < main.js) bytes"
 
-      # 逐台注入身份 → catalogPage() 内部走 discoveryTab → tab/v(tab_type=8)
-      # → 校验 all/playlet/motion_comic/ai_playlet 四类齐全且非空 → 缺类即判异常（首页探针判红）。
-      # 异常复测3次确认。指定排名 N 时只检测前 N 名。
-      - name: 检测首页分类异常
+      # 逐台注入身份 → 检测 HongguoAPI 全部接口（首页/信息流/新剧/搜索/建议/剧场/榜单/
+      # 演员榜/详情/季/相关/推荐/弹幕 共15项）。每个接口失败重试1次（最多2次，任一成功即正常）。
+      # 核心判据仍是首页四类（catalogPage→discoveryTab→tab/v tab_type=8 的
+      # all/playlet/motion_comic/ai_playlet 四类齐全非空）；详情动态取热播榜第一的剧判空（不固定剧）。
+      # 非核心接口若在"首页正常的基准身份"上也频繁失败→判定为抖动接口，
+      # 仅报告不剔除，避免 search 等偶发空正文误删正常身份。指定排名 N 时只检测前 N 名。
+      - name: 检测全部接口异常
         env:
-          CHECK_FILE: ${{ github.event.inputs.use_device_pool == 'true' && 'device_pool.json' || 'new_id.json' }}
-          RANK_N: ${{ github.event.inputs.use_device_pool == 'true' && '' || github.event.inputs.rank_n || '' }}
-          HOME_RETRY: '3'
-          HOME_DELAY_MS: '180'
+          # 只有显式 false（手动不勾选）才扫 new_id.json；默认勾选/定时空值都扫 device_pool.json
+          CHECK_FILE: ${{ github.event.inputs.use_device_pool == 'false' && 'new_id.json' || 'device_pool.json' }}
+          RANK_N: ${{ github.event.inputs.use_device_pool == 'false' && github.event.inputs.rank_n || '' }}
+          PROBE_ATTEMPTS: '2'          # 每接口最多2次（失败重试1次）
+          PROBE_DELAY_MS: '180'        # 同接口重试间隔
+          INTERFACE_DELAY_MS: '80'     # 接口之间间隔
+          PROBE_TIMEOUT_MS: '15000'    # 单接口超时
+          UNRELIABLE_RATIO: '0.5'      # 非核心接口在基准身份失败率>50%→仅报告
+          FAIL_POLICY: 'calibrated'    # calibrated=基准校准 / home=仅首页 / strict=所有接口
           HOME_OUT: 'data/home_check.json'
           SELF_CHECK: '0'
-        run: node scripts/check_home.mjs
+        run: node scripts/check_all.mjs
 
       # 仅扫 new_id.json 时：把检测合格的前 N 名增量写入 device_pool.json（按 iid 去重），完成后删除 new_id.json。
+      # 注意：检测结果仍写入 data/home_check.json，下游 merge/finalize 读取 results[].ok，字段兼容。
       - name: 合格身份写入设备池并删除 new_id.json
-        if: ${{ github.event.inputs.use_device_pool != 'true' }}
+        if: ${{ github.event.inputs.use_device_pool == 'false' }}
         run: node scripts/merge_to_device_pool.mjs
 
       # 两种扫描都执行：把检测中判为异常的身份从 device_pool.json 删除，并对整个设备池按 iid 去重。
