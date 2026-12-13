@@ -16,8 +16,8 @@ process.env.RANK_INDEX=String(RANK-1);          // resolveTarget 用 0-based
 const USE_REGISTER=String(process.env.USE_REGISTER||'')==='true'; // 勾选=注册，否则=随机生成
 const TOTAL=Number(process.env.SCAN_COUNT||10);
 // 间隔只用于注册模式（防注册接口限流）；随机模式不调注册接口，完全去掉等待。
-const DELAY=USE_REGISTER?Number(process.env.SCAN_DELAY_MS||3000):0;
-const BACKOFF=Number(process.env.REG_BACKOFF_MS||4000);
+const DELAY=USE_REGISTER?Number(process.env.SCAN_DELAY_MS||300):0;
+const BACKOFF=Number(process.env.REG_BACKOFF_MS||1000);
 
 // 随机数字串：15~20 位，首位非 0
 function randDigits(){
