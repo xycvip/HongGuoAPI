@@ -232,10 +232,15 @@ jobs:
           const head = plain.subarray(0, 2048).toString('utf8').toLowerCase();
           if (head.includes('<html') || head.includes('<!doctype'))
             throw new Error('文件开头是 HTML，可能下到了错误页');
-          if (!plain.includes(Buffer.from('module.exports')))
-            throw new Error('缺少 module.exports，不是可加载的脚本');
-          if (!plain.subarray(Math.max(0, plain.length - 8192)).includes(Buffer.from('module.exports')))
-            throw new Error('脚本尾部缺少 module.exports，文件可能被截断');
+          // 尾部导出哨兵：兼容两种构建产物
+          //  - 旧构建：以 module.exports 收尾；
+          //  - 当前单文件构建：IIFE 挂载 globalThis.HongguoAPI，末尾为 API.xxx 赋值 + `})();`
+          // 仅用全文件 contains('module.exports') 会漏判截断，故按尾部特征判定。
+          const tail8k = plain.subarray(Math.max(0, plain.length - 8192)).toString('utf8');
+          const tailHasModuleExports = tail8k.includes('module.exports');
+          const tailHasGlobalApi = tail8k.includes('HongguoAPI') && /\)\s*;?\s*$/.test(tail8k);
+          if (!tailHasModuleExports && !tailHasGlobalApi)
+            throw new Error('脚本尾部缺少导出标记（module.exports 或 HongguoAPI 完成收尾），文件可能被截断');
 
           try {
             new vm.Script(plain.toString('utf8'), { filename: path.basename(INPUT) });
