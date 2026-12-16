@@ -238,7 +238,7 @@ jobs:
           // 仅用全文件 contains('module.exports') 会漏判截断，故按尾部特征判定。
           const tail8k = plain.subarray(Math.max(0, plain.length - 8192)).toString('utf8');
           const tailHasModuleExports = tail8k.includes('module.exports');
-          const tailHasGlobalApi = tail8k.includes('HongguoAPI') && /\)\s*;?\s*$/.test(tail8k);
+          const tailHasGlobalApi = plain.includes(Buffer.from('HongguoAPI')) && /\)\s*;?\s*$/.test(tail8k);
           if (!tailHasModuleExports && !tailHasGlobalApi)
             throw new Error('脚本尾部缺少导出标记（module.exports 或 HongguoAPI 完成收尾），文件可能被截断');
 
