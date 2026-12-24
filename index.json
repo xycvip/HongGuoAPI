@@ -8,11 +8,11 @@
   "script": {
     "path": "output/main.br",
     "url": "https://raw.githubusercontent.com/xycvip/HongGuoAPI/main/output/main.br",
-    "size": 221957,
-    "cipherSha256": "a40881fb3b278a4531c2ed3dfb9270486646c24fcfbca078c375ef18f67cabd2",
-    "plainSha256": "9c343517894070aa7875de75ad7bbf456c9978424d01f505d98d1733100306d2",
-    "version": "v1.0.59",
-    "builtAt": "2026-12-24 08:52:27 +08:00",
+    "size": 222309,
+    "cipherSha256": "a9b5a79d3eabdb166ba68478517090bbdfe97b7b49ae2ba4a852f087077f8d43",
+    "plainSha256": "0833fcab831c4e26f5be3b3051e65d0a090b8d7cf780cdf04b86438425c97dae",
+    "version": "v1.0.60",
+    "builtAt": "2026-12-24 10:26:40 +08:00",
     "encoding": "br+aes-256-cbc"
   }
 }
